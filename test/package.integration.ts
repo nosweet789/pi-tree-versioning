@@ -5,7 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { RpcClient } from "@earendil-works/pi-coding-agent";
+import { RpcClient, VERSION as piVersion } from "@earendil-works/pi-coding-agent";
 import { fixture, type Fixture } from "./harness.ts";
 
 const execute = promisify(execFile);
@@ -78,8 +78,8 @@ test("the local archive includes its explicit entry, both languages, license, an
   for (const name of ["@earendil-works/pi-coding-agent", "@earendil-works/pi-ai", "@earendil-works/pi-tui", "typebox"]) {
     assert.equal(manifest.peerDependencies[name], "*");
     assert.equal(manifest.dependencies[name], undefined);
+    if (name !== "typebox") assert.equal(manifest.devDependencies[name], piVersion, name);
   }
-  assert.equal(manifest.devDependencies["@earendil-works/pi-coding-agent"], "1.5.2");
   const preview = JSON.parse((await run("npm", ["pack", "--dry-run", "--json"])).stdout)[0];
   const paths: string[] = preview.files.map((file: { path: string }) => file.path);
   for (const path of ["package.json", "src/index.ts", "src/preferences.ts", "src/repositories.ts", "src/locales/en.ts", "src/locales/zh-CN.ts", "README.md", "README.zh-CN.md", "LICENSE"]) {

@@ -451,7 +451,7 @@ async function inspectSessionViewerModes(app: TestApp, view: ReturnType<typeof v
   view.verify();
 }
 
-function assertPatchRow(lines: string[], theme: Theme, color: ThemeColor, ...spans: (string | [string])[]) {
+function assertPatchRow(lines: readonly string[], theme: Theme, color: ThemeColor, ...spans: (string | [string])[]) {
   const text = spans.flat().join("");
   const row = lines.find(line => stripVTControlCharacters(line).trimEnd() === text.trimEnd());
   assert.ok(row, `Missing patch line: ${text}`);
@@ -633,7 +633,7 @@ test("expanded diffs distinguish changes, context, and metadata without mistakin
     await useModel(app, () => responseStream({ content: [{ type: "text", text: "Done." }] }));
     await writeFile(join(workspace.cwd, "notes.txt"), "context\n++ added\nlast\n");
     await app.session.prompt("Record patch lines resembling headers.");
-    const checkPatch = (lines: string[]) => {
+    const checkPatch = (lines: readonly string[]) => {
       const output = lines.join("\n");
       const removed = lines.find(line => stripVTControlCharacters(line).trimEnd() === "--- removed");
       const added = lines.find(line => stripVTControlCharacters(line).trimEnd() === "+++ added");
@@ -670,7 +670,7 @@ test("cards and the session viewer emphasize paths and statistics using the acti
     await useModel(app, () => responseStream({ content: [{ type: "text", text: "Done." }] }));
     await writeFile(join(workspace.cwd, "notes.txt"), "saved text\n");
     await app.session.prompt("Record a styled diff.");
-    const checkSummary = (lines: string[], title: string) => {
+    const checkSummary = (lines: readonly string[], title: string) => {
       const output = lines.join("\n");
       assert.ok(output.includes(theme.bold(title)), "The title must be bold");
       assert.ok(output.includes(theme.bold("notes.txt")), "Paths must stand out from metadata");

@@ -8,7 +8,7 @@ Keep file history alongside pi's native session tree: save checkpoints after eac
 
 ## Install
 
-Verified host: **@earendil-works/pi-coding-agent 1.5.2**. Have Git, Node.js, and the npm command-line client available.
+Minimum supported host: **Pi 1.5.2** (`@earendil-works/pi-coding-agent`). You also need Git, Node.js, and the npm CLI.
 
 ```sh
 pi install git:github.com/nosweet789/pi-tree-versioning

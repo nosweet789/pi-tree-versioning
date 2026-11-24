@@ -62,7 +62,9 @@ test("headless diff commands show a localized notice without writing it to the o
     });
     run.child.stdin!.end();
     const { stdout, stderr } = await run;
-    assert.equal(stderr.trim(), "当前目录不在 Git 工作区内，无法查看文件差异。");
+    // Pi can also report startup diagnostics on stderr when no model is configured.
+    const notice = "当前目录不在 Git 工作区内，无法查看文件差异。";
+    assert.deepEqual(stderr.split(/\r?\n/).filter(line => line.includes(notice)), [notice]);
     if (mode === "print") assert.equal(stdout, "");
     else assert.equal(JSON.parse(stdout.trim()).type, "session");
   }
