@@ -1,10 +1,11 @@
-import { isUtf8 } from "node:buffer";
 import { execFile, spawnSync } from "node:child_process";
-import { lstatSync, realpathSync, type Stats } from "node:fs";
-import { lstat, opendir, realpath } from "node:fs/promises";
-import { basename, delimiter, dirname, isAbsolute, join, relative, sep } from "node:path";
+import { lstatSync, type Stats } from "node:fs";
+import { lstat, opendir } from "node:fs/promises";
+import { delimiter, isAbsolute, resolve, sep } from "node:path";
 import { promisify } from "node:util";
-import { canonicalLocation, isWithin } from "./paths.ts";
+import { LocalizedError } from "./language.ts";
+import { canonicalLocation, isWithin, realLocation, realLocationSync, statIfPresent } from "./paths.ts";
+import { joinPath as join, leafPath as basename, nativePath, parentPath as dirname, pathComponents, pathFromBytes, pathKey } from "./path-bytes.ts";
 
 const exec = promisify(execFile);
 const searchEntryLimit = 10_000;
@@ -29,9 +30,11 @@ export function isSearchDepth(value: unknown): value is number {
 }
 
 export function validPath(path: string): boolean {
-  return !path.includes("\0") && !isAbsolute(path) &&
-    !(sep === "\\" && (path.includes("\\") || /^[a-z]:/i.test(path))) &&
-    !path.split("/").some(segment => ["", ".", "..", ".git"].includes(segment.toLowerCase()));
+  try {
+    const key = pathKey(path);
+    return !isAbsolute(key) && !(sep === "\\" && (key.includes("\\") || /^[a-z]:/i.test(key))) &&
+      !key.split("/").some(segment => ["", ".", "..", ".git"].includes(segment.toLowerCase()));
+  } catch { return false; }
 }
 
 
@@ -44,15 +47,39 @@ function gitOptions(locale?: string) {
   return { env: environment, encoding: "buffer" as const, maxBuffer: 64 * 1024 * 1024, timeout: 30_000 };
 }
 
-function decodeGitOutput(stdout: Buffer, stderr: Buffer) {
-  // Git may exit successfully while warning that unreadable directories were skipped.
-  if (stderr.length) throw new Error("Git reported a diagnostic: " + String(stderr));
-  if (!isUtf8(stdout)) throw new Error("Git returned paths that are not valid UTF-8");
-  return stdout.toString("utf8");
+function gitCommand(cwd: string | Buffer, args: string[], locale?: string) {
+  if (typeof cwd === "string") return { file: "git", args: ["-C", cwd, ...args], options: gitOptions(locale) };
+  // Node's child-process argv/cwd cannot reliably carry pathname bytes. Let
+  // POSIX sh supply exactly one byte argument; the fixed script never evaluates
+  // path data. The final dot preserves trailing newlines in command substitution.
+  const octal = Array.from(cwd, byte => "\\0" + byte.toString(8).padStart(3, "0")).join("");
+  const script = 'dir=$(printf "%b." "$1") || exit; shift; exec git -C "${dir%.}" "$@"';
+  return { file: "/bin/sh", args: ["-c", script, "sh", octal, ...args], options: gitOptions("C") };
 }
 
-async function git(cwd: string, args: string[], { input, locale }: { input?: string; locale?: string } = {}): Promise<string> {
-  const command = exec("git", ["-C", cwd, ...args], gitOptions(locale));
+function gitOutput(stdout: Buffer, stderr: Buffer) {
+  // Git may exit successfully while warning that unreadable directories were skipped.
+  if (stderr.length) throw new Error(String(stderr));
+  return stdout;
+}
+
+function gitPath(output: Buffer) {
+  if (output.at(-1) !== 10) throw new LocalizedError("invalidGitPathOutput");
+  return output.subarray(0, sep === "\\" && output.at(-2) === 13 ? -2 : -1);
+}
+
+function* gitRecords(data: Buffer) {
+  for (let start = 0; start < data.length;) {
+    const end = data.indexOf(0, start);
+    if (end <= start) throw new Error("Invalid NUL-delimited Git output");
+    yield data.subarray(start, end);
+    start = end + 1;
+  }
+}
+
+async function git(cwd: string | Buffer, args: string[], { input, locale }: { input?: Buffer; locale?: string } = {}): Promise<Buffer> {
+  const invocation = gitCommand(cwd, args, locale);
+  const command = exec(invocation.file, invocation.args, invocation.options);
   const inputComplete = input === undefined ? Promise.resolve() : new Promise<void>((resolve, reject) => {
     const stream = command.child.stdin!;
     stream.on("error", reject);
@@ -62,12 +89,12 @@ async function git(cwd: string, args: string[], { input, locale }: { input?: str
     if (args[0] === "check-ignore" && error.code === 1) return { stdout: Buffer.alloc(0), stderr: error.stderr ?? Buffer.alloc(0) };
     throw error;
   }), inputComplete]);
-  return decodeGitOutput(stdout, stderr);
+  return gitOutput(stdout, stderr);
 }
 
 export async function workspaceRoot(cwd: string): Promise<string> {
-  const output = await git(cwd, ["rev-parse", "--show-toplevel"], { locale: "C" });
-  return realpath(output.replace(/\r?\n$/, ""));
+  const output = await git(nativePath(cwd), ["rev-parse", "--show-toplevel"], { locale: "C" });
+  return realLocation(gitPath(output));
 }
 
 async function discoveryCeilings() {
@@ -77,7 +104,7 @@ async function discoveryCeilings() {
     // Git trusts entries after the first empty component to be free of symlinks.
     if (!entry) { resolveSymlinks = false; continue; }
     if (!isAbsolute(entry)) continue;
-    const ceiling = resolveSymlinks ? await realpath(entry).catch(() => undefined) :
+    const ceiling = resolveSymlinks ? await realLocation(entry).catch(() => undefined) :
       entry.replace(sep === "\\" ? /[\\/]+$/ : /\/+$/, "");
     if (ceiling) ceilings.add(ceiling);
   }
@@ -90,21 +117,21 @@ export async function findWorkspaceRoot(cwd: string): Promise<string | undefined
   catch (error) {
     const failure = error as { code?: number; stderr?: Buffer };
     if (failure?.code !== 128 || !Buffer.isBuffer(failure.stderr)) throw error;
-    const diagnostic = failure.stderr.toString("utf8").trimEnd();
+    const diagnostic = failure.stderr.toString("latin1").trimEnd();
     // Git discovered a repository, but it has no working tree here (e.g. a bare repository).
     if (diagnostic === "fatal: this operation must be run in a work tree") return undefined;
     const mount = /^fatal: not a git repository \(or any parent up to mount point (.+)\)\r?\nStopping at filesystem boundary \(GIT_DISCOVERY_ACROSS_FILESYSTEM not set\)\.$/s.exec(diagnostic);
     if (!mount && diagnostic !== "fatal: not a git repository (or any of the parent directories): .git") throw error;
 
-    const currentDirectory = await realpath(cwd);
-    const boundary = mount ? await realpath(mount[1]!) : undefined;
+    const currentDirectory = await realLocation(nativePath(cwd));
+    const boundary = mount ? await realLocation(Buffer.from(mount[1]!, "latin1")) : undefined;
     if (boundary && !isWithin(boundary, currentDirectory)) throw error;
     const ceilings = await discoveryCeilings();
     // Git can report the same diagnostic for an invalid or unreadable .git directory.
     // Git searches the current directory and mount root, but not its discovery ceiling.
     for (let directory = currentDirectory; ; directory = dirname(directory)) {
       if (directory !== currentDirectory && ceilings.has(directory)) return undefined;
-      const marker = await lstat(join(directory, ".git")).catch(error => {
+      const marker = await lstat(nativePath(join(directory, ".git"))).catch(error => {
         if (error.code !== "ENOENT") throw error;
         return undefined;
       });
@@ -116,29 +143,19 @@ export async function findWorkspaceRoot(cwd: string): Promise<string | undefined
 
 
 async function entryLocation(path: string) {
-  const stat = await lstat(path).catch(error => {
-    if (!["ENOENT", "ENOTDIR"].includes(error.code)) throw error;
-    return undefined;
-  });
+  const stat = await statIfPresent(path);
   // Resolve filesystem spelling without following a leaf symbolic link.
-  const location = stat && !stat.isSymbolicLink() ? await realpath(path) :
-    join(await canonicalLocation(dirname(path)), basename(path));
+  const location = stat && !stat.isSymbolicLink() ? await realLocation(nativePath(path)) :
+    join(await canonicalLocation(nativePath(dirname(path))), basename(path));
   return { location, stat };
 }
 
-
-async function statIfPresent(path: string) {
-  return lstat(path).catch(error => {
-    if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
-    return undefined;
-  });
-}
 
 async function isAdministrativeDirectory(path: string) {
   if (!(await statIfPresent(join(path, "HEAD")))?.isFile() ||
       !(await statIfPresent(join(path, "objects")))?.isDirectory() ||
       !(await statIfPresent(join(path, "refs")))?.isDirectory()) return false;
-  return await realpath((await git(path, ["rev-parse", "--absolute-git-dir"])).replace(/\r?\n$/, "")) === path;
+  return await realLocation(gitPath(await git(nativePath(path), ["rev-parse", "--absolute-git-dir"]))) === path;
 }
 
 async function isRepositoryBoundary(path: string) {
@@ -147,9 +164,9 @@ async function isRepositoryBoundary(path: string) {
 
 async function assertDirectory(root: string, path: string) {
   let current = root;
-  for (const segment of [".", ...path.split("/").filter(segment => segment !== ".")]) {
+  for (const segment of [".", ...pathComponents(path).filter(segment => segment !== ".")]) {
     current = join(current, segment);
-    if (!(await lstat(current)).isDirectory()) throw new Error("Repository path is missing or traverses a symbolic link: " + current);
+    if (!(await lstat(nativePath(current))).isDirectory()) throw new Error("Repository path is missing or traverses a symbolic link: " + current);
   }
 }
 
@@ -169,23 +186,24 @@ const administrativePathArgs = (flag: AdministrativePathFlag) => ["rev-parse", "
 function liveAdministrativePath(directory: string, flag: AdministrativePathFlag) {
   // Resolve redirects using Git's own rules. Keep this last read bounded because
   // it runs synchronously in the write window rather than during collection.
-  const { error, status, stdout, stderr } = spawnSync("git", ["-C", directory, ...administrativePathArgs(flag)], {
-    ...gitOptions(), timeout: 5_000, killSignal: "SIGKILL",
+  const invocation = gitCommand(nativePath(directory), administrativePathArgs(flag));
+  const { error, status, stdout, stderr } = spawnSync(invocation.file, invocation.args, {
+    ...invocation.options, timeout: 5_000, killSignal: "SIGKILL",
   });
   if (error) throw error;
   if (status !== 0) throw new Error("Git could not resolve the repository layout before restoration: " + directory);
-  return realpathSync.native(decodeGitOutput(stdout, stderr).replace(/\r?\n$/, ""));
+  return realLocationSync(gitPath(gitOutput(stdout, stderr)));
 }
 
 async function repository(root: string, path: string) {
   await assertDirectory(root, path);
   const directory = join(root, path);
   const markerPath = join(directory, ".git");
-  const marker = await lstat(markerPath);
+  const marker = await lstat(nativePath(markerPath));
   if (path !== "." && !marker.isDirectory()) throw new Error("Nested repository is no longer an ordinary repository: " + path);
   if (await workspaceRoot(directory) !== directory) throw new Error("Repository root changed: " + path);
   const administrativePath = async (flag: AdministrativePathFlag) =>
-    realpath((await git(directory, administrativePathArgs(flag))).replace(/\r?\n$/, ""));
+    realLocation(gitPath(await git(nativePath(directory), administrativePathArgs(flag))));
   const gitDirectory = await administrativePath("--absolute-git-dir");
   const commonMarkerPath = join(gitDirectory, "commondir");
   const commonMarker = await statIfPresent(commonMarkerPath);
@@ -197,19 +215,21 @@ async function repository(root: string, path: string) {
   if (path !== "." && (gitDirectory !== join(directory, ".git") || commonDirectory !== gitDirectory)) {
     throw new Error("Nested worktrees and redirected Git directories are not supported: " + path);
   }
-  const administrative = await lstat(gitDirectory);
-  const commonIdentity = commonDirectory === gitDirectory ? undefined : await lstat(commonDirectory);
+  const administrative = await lstat(nativePath(gitDirectory));
+  const commonIdentity = commonDirectory === gitDirectory ? undefined : await lstat(nativePath(commonDirectory));
   const identity: RepositoryIdentity = {
     path, gitDirectory, commonDirectory, device: administrative.dev, inode: administrative.ino,
   };
-  const tracked = await git(directory, ["ls-files", "--stage", "-z"]);
-  const untracked = await git(directory, ["ls-files", "--others", "--exclude-standard", "-z"]);
-  const paths = new Set(untracked.split("\0").filter(Boolean));
+  const tracked = await git(nativePath(directory), ["ls-files", "--stage", "-z"]);
+  const untracked = await git(nativePath(directory), ["ls-files", "--others", "--exclude-standard", "-z"]);
+  const paths = new Set(Array.from(gitRecords(untracked), pathFromBytes));
   const trackedPaths = new Set<string>();
   const excluded = [gitDirectory, commonDirectory];
-  for (const record of tracked.split("\0").filter(Boolean)) {
-    const file = record.slice(record.indexOf("\t") + 1);
-    if (record.startsWith("160000 ")) excluded.push(join(directory, file));
+  for (const record of gitRecords(tracked)) {
+    const tab = record.indexOf(9);
+    if (tab < 0) throw new Error("Invalid Git index record");
+    const file = pathFromBytes(record.subarray(tab + 1));
+    if (record.subarray(0, 7).toString() === "160000 ") excluded.push(join(directory, file));
     else { paths.add(file); trackedPaths.add(file); }
   }
   return { identity, directory, paths, trackedPaths, excluded, layoutBindings, commonIdentity };
@@ -231,11 +251,14 @@ export async function discoverRepositories(root: string, searchDepth: number): P
     const parent = pending.pop()!;
     if (parent.depth >= searchDepth) continue;
     await assertDirectory(root, parent.path);
-    for await (const entry of await opendir(join(root, parent.path))) {
+    // Node supports Buffer dirent names; the opendir declarations omit that encoding.
+    for await (const entry of await opendir(nativePath(join(root, parent.path)), { encoding: "buffer" as BufferEncoding })) {
       checkDeadline();
       if (++entries > searchEntryLimit) throw new Error("Repository search exceeded its entry limit");
-      if (!entry.isDirectory() || entry.name.toLowerCase() === ".git") continue;
-      const path = parent.path === "." ? entry.name : parent.path + "/" + entry.name;
+      if (!entry.isDirectory()) continue;
+      if (!Buffer.isBuffer(entry.name)) throw new Error("Directory did not return pathname bytes");
+      const name = pathFromBytes(entry.name);
+      const path = parent.path === "." ? name : parent.path + "/" + name;
       if (!validPath(path)) continue;
       const directory = join(root, path);
       if ([...excluded].some(exclusion => isWithin(exclusion, directory))) continue;
@@ -257,6 +280,14 @@ export async function discoverRepositories(root: string, searchDepth: number): P
   return { searchDepth, repositories: [first.identity, ...nested] };
 }
 
+function canonicalAbsolutePath(path: unknown): boolean {
+  if (typeof path !== "string") return false;
+  try {
+    const key = pathKey(path);
+    return isAbsolute(key) && resolve(key) === key;
+  } catch { return false; }
+}
+
 export function isRepositoryScope(value: unknown): value is RepositoryScope {
   const scope = value as RepositoryScope | undefined;
   if (!scope || !isSearchDepth(scope.searchDepth) || !Array.isArray(scope.repositories) ||
@@ -264,8 +295,8 @@ export function isRepositoryScope(value: unknown): value is RepositoryScope {
   const paths = new Set<string>();
   for (const item of scope.repositories) {
     if (!item || typeof item.path !== "string" ||
-        !(item.path === "." || validPath(item.path) && item.path.split("/").length <= scope.searchDepth) ||
-        paths.has(item.path) || !isAbsolute(item.gitDirectory ?? "") || !isAbsolute(item.commonDirectory ?? "") ||
+        !(item.path === "." || validPath(item.path) && pathComponents(item.path).length <= scope.searchDepth) ||
+        paths.has(item.path) || !canonicalAbsolutePath(item.gitDirectory) || !canonicalAbsolutePath(item.commonDirectory) ||
         !Number.isSafeInteger(item.device) || !Number.isSafeInteger(item.inode)) return false;
     paths.add(item.path);
   }
@@ -289,7 +320,7 @@ export async function workspaceScope(root: string, saved?: RepositoryScope) {
   const exclusions = await Promise.all(repositories.flatMap(item => item.excluded).map(async path => ({
     path, ...await entryLocation(path),
   })));
-  const marker = await lstat(join(root, ".git"));
+  const marker = await lstat(nativePath(join(root, ".git")));
   const alternate = await statIfPresent(join(root, ".GIT"));
   const caseInsensitive = alternate?.dev === marker.dev && alternate.ino === marker.ino;
   const spelling = (path: string) => caseInsensitive ? path.normalize("NFD").toLowerCase() : path;
@@ -306,13 +337,13 @@ export async function workspaceScope(root: string, saved?: RepositoryScope) {
     .sort((left, right) => specificity(right) - specificity(left))[0]!;
   const ownership = new Map<string, Promise<string | undefined>>();
   const currentOwner = (path: string): Promise<string | undefined> => {
-    const parent = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : ".";
+    const parent = pathComponents(path).slice(0, -1).join("/") || ".";
     const cached = ownership.get(parent);
     if (cached) return cached;
     const checking = (async () => {
       let owner = ".";
       let current = "";
-      for (const segment of parent === "." ? [] : parent.split("/")) {
+      for (const segment of parent === "." ? [] : pathComponents(parent)) {
         current = current ? current + "/" + segment : segment;
         const stat = await statIfPresent(join(root, current));
         if (!stat) break;
@@ -369,7 +400,10 @@ export async function workspaceScope(root: string, saved?: RepositoryScope) {
       for (const item of repositories) {
         const targets = targetPaths.filter(path => declaredOwner(path) === item && !trackedPaths.has(path))
           .map(path => item.identity.path === "." ? path : path.slice(item.identity.path.length + 1));
-        if (targets.length && await git(item.directory, ["check-ignore", "--no-index", "-z", "--stdin"], { input: targets.join("\0") + "\0" })) {
+        if (!targets.length) continue;
+        // A leading ./ makes even a name starting with ':' a literal Git path.
+        const input = Buffer.concat(targets.flatMap(path => [Buffer.from("./"), Buffer.from(nativePath(path)), Buffer.from([0])]));
+        if ((await git(nativePath(item.directory), ["check-ignore", "--no-index", "-z", "--stdin"], { input })).length) {
           throw new Error("Restore would replace an untracked ignored path in repository: " + item.identity.path);
         }
       }
@@ -377,23 +411,23 @@ export async function workspaceScope(root: string, saved?: RepositoryScope) {
     async verify() {
       for (const { identity } of repositories) {
         await assertDirectory(root, identity.path);
-        verifyGitDirectory(identity, await lstat(identity.gitDirectory));
+        verifyGitDirectory(identity, await lstat(nativePath(identity.gitDirectory)));
       }
     },
     verifyBeforeWrite() {
       // Join the synchronous restore window after the caller's final Git lookup.
       for (const { directory, identity, layoutBindings, commonIdentity } of repositories) {
-        if (realpathSync.native(directory) !== directory) throw new Error("Repository path changed before restoration: " + identity.path);
+        if (realLocationSync(nativePath(directory)) !== directory) throw new Error("Repository path changed before restoration: " + identity.path);
         for (const { path, stat, flag, resolved } of layoutBindings) {
-          const current = lstatSync(path, { throwIfNoEntry: false });
+          const current = lstatSync(nativePath(path), { throwIfNoEntry: false });
           if (stat?.dev !== current?.dev || stat?.ino !== current?.ino ||
               (stat && !stat.isDirectory() && (stat.ctimeMs !== current?.ctimeMs || stat.size !== current?.size ||
                 liveAdministrativePath(directory, flag) !== resolved))) {
             throw new Error("Repository layout changed before restoration: " + identity.path);
           }
         }
-        verifyGitDirectory(identity, lstatSync(identity.gitDirectory));
-        if (commonIdentity && !matchesDirectory(lstatSync(identity.commonDirectory), commonIdentity)) {
+        verifyGitDirectory(identity, lstatSync(nativePath(identity.gitDirectory)));
+        if (commonIdentity && !matchesDirectory(lstatSync(nativePath(identity.commonDirectory)), commonIdentity)) {
           throw new Error("Common Git directory changed before restoration: " + identity.path);
         }
       }

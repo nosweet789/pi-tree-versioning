@@ -80,7 +80,7 @@ File restoration is **on by default**. Use these commands to check the switch, c
 /tree-versioning-restore here
 ```
 
-No argument, or `help`, shows the current state and usage. The choice is saved globally in the extension's `tree-versioning/preferences.json`, under the pi data directory. It applies across workspaces, new sessions, session switches, reloads, and restarts; a new session does **not** reset it to on. Other already-running pi instances pick up the saved choice when their extension runtime reloads, for example with `/reload`.
+No argument, or `help`, shows the current state and usage (on stderr in print and JSON modes). The choice is saved globally in the extension's `tree-versioning/preferences.json`, under the pi data directory. It applies across workspaces, new sessions, session switches, reloads, and restarts; a new session does **not** reset it to on. Other already-running pi instances pick up the saved choice when their extension runtime reloads, for example with `/reload`.
 
 With restoration **off**, `/tree` and `/fork` keep current disk files and `here` is unavailable. Baseline and checkpoint capture, diff cards and queries, and fork/clone snapshot inheritance continue normally. A subsequent round records the actual disk state, even if it differs from the conversation's historical position.
 
@@ -103,12 +103,12 @@ This table applies only when the session has file versioning active.
 
 Checkpoints represent **complete processing rounds**, rather than every message or tool step. At a destination without its own checkpoint, restoration follows that destination's ancestors to the nearest preceding checkpoint, or an applicable baseline. The notification names the state actually restored. Pi's native destination is authoritative: selecting a user message resumes at its parent.
 
-A fork or clone inherits the source baseline and only the copied path's checkpoints. Saved-session comparisons continue from that inherited baseline. Once inheritance completes, the child owns its snapshots independently, so clearing the source history later leaves the child's history usable. This inheritance applies within the same Git working tree.
+A fork or clone inherits the source baseline and only the copied path's checkpoints. Saved-session comparisons continue from that inherited baseline. Once inheritance completes, the child owns its snapshots independently, so clearing the source history later leaves the child's history usable. This inheritance applies within the same Git working tree. If a copied label cannot be distinguished from a label added during startup, the extension reports that inheritance is unavailable rather than restoring from an unverified node. If more than one fork or clone request could have produced the same native copy, the extension only inherits history that agrees across those requests. It only restores automatically if all matching requests still authorize restoration. Otherwise, with restoration enabled and history available, use `/tree-versioning-restore here` to review and confirm the target.
 
 ### When an operation fails
 
-- **Preference failures:** if loading or reading preferences before a save fails, the extension reports the error and disables restoration for that runtime; file-history initialization and collection remain independent. Damaged preferences are left untouched: correct the file, then reload or retry the command. If only writing fails, the previous choice remains and no successful save is reported.
-- **Busy preference lock:** preference saves are serialized across pi processes. If the lock stays busy for five seconds, the save fails instead of overwriting another writer. A terminated writer can leave `tree-versioning/preferences.json.lock` under the pi data directory. Stop all pi processes using that data directory before removing this lock directory and retrying.
+- **Preference failures:** if loading or reading preferences before a save fails, the extension reports the error and disables restoration for that runtime; file-history initialization and collection remain independent. Damaged preferences are left untouched: correct the file, then reload or retry the command. If the new preferences cannot be written, the previous choice remains. If they were saved but the lock could not be removed, the new choice is already in effect; the error concerns lock cleanup.
+- **Busy preference lock:** preference saves are serialized across pi processes. If the lock stays busy for five seconds, the save fails and this runtime disables restoration rather than assuming the saved switch is safe. A terminated writer can leave `tree-versioning/preferences.json.lock` under the pi data directory. Stop all pi processes using that data directory before removing this lock directory and retrying.
 - **Capture failure:** the extension reports that the round was not recorded. If only the diff comparison fails, the checkpoint remains recorded and its card reports the comparison error.
 - **Missing, damaged, or uncovered history:** files stay in place and the extension reports the unavailable history. Queries report an error rather than an empty diff or a substitute from another branch.
 - **Restore failure:** the native conversation destination remains selected, and **files may be partially restored**. If a fork already succeeded, the child session remains. Inspect the files and resolve the error, then use `/tree-versioning-restore here` to retry at the current position.
@@ -129,7 +129,9 @@ Ask the agent to inspect restoration status and file history using these read-on
 | `turn` | Selected checkpoint's preceding checkpoint, or applicable baseline | Selected checkpoint |
 | `session` | Session baseline | Current path's saved checkpoint |
 
-For `turn`, optional `checkpointId` selects an ID from `session_checkpoints`; omitting it uses the current path's nearest checkpoint. Optional `files` filters by exact outer-workspace-relative paths, including nested prefixes such as `nested/notes.txt`, with an optional leading `@`. These are exact paths, not globs; an empty array selects no files.
+For `turn`, optional `checkpointId` selects an ID from `session_checkpoints`; omitting it uses the current path's nearest checkpoint. Optional `files` filters by exact outer-workspace-relative paths, including nested prefixes such as `nested/notes.txt`. Copy the reported path verbatim. For `@notes.txt`, a literal `@notes.txt` at either endpoint takes precedence; otherwise it is shorthand for `notes.txt`. Without a literal match, the path after `@` must be a valid relative path. An empty array selects no files; globs are not supported.
+
+A filename component that is not valid UTF-8 is displayed as `./bytes:<lowercase hex>`. Keep the `./` when filtering: `dir/./bytes:ff` names a single byte `ff`, while `dir/bytes:ff` names the ordinary text file. On POSIX, accessing Git through directory names containing these bytes also requires `/bin/sh`. If two directories have the same decoded spelling, the extension uses the physical launch directory for its own file history; it does not change how other Pi tools resolve paths. Pi itself may reject the decoded working directory as missing before extensions start. If that happens, launch Pi from a UTF-8 directory in the intended working tree, if one is available.
 
 Before the first checkpoint, `session` compares the baseline to itself and `turn` reports `no_checkpoint`. A missing or damaged required snapshot is an error. Queries leave workspace files, the native tree position, and checkpoints unchanged; the normal end-of-round capture still runs after an agent round containing only queries.
 
@@ -164,6 +166,8 @@ By default, the extension manages the **whole outer Git working tree**, includin
 
 Files ignored and untracked by their owning repository, unenrolled nested repositories, Git administrative data, submodule contents, and paths outside the outer working tree are excluded. Symbolic links are stored as links rather than followed. The extension preserves Git HEAD, branch selection, and the index.
 
+On POSIX, restoring over an existing regular file keeps its current read/write permission bits and applies the saved executable flag. If the file must be recreated without a regular predecessor, it starts with owner-only access. Snapshots do not record ownership, ACLs, or special mode bits.
+
 Snapshots live under `~/.pi/agent/tree-versioning/<session-id>/`, following `PI_CODING_AGENT_DIR` when set. Keep the pi data directory and session files outside the managed working tree. Persistent sessions retain their file history across restarts; `--no-session` conversations end with the process.
 
 New round checkpoints within a session share one full snapshot when their managed file states are identical. Each round keeps its own checkpoint and diff card. The baseline is stored separately, and forks and clones keep their own copies of inherited data. Existing snapshots stay readable without migration.
@@ -185,17 +189,6 @@ Use `/tree-versioning-language help` to see the current preference. The selectio
 `auto` checks `LC_ALL`, `LC_MESSAGES`, `LANG`, then the system locale. Simplified Chinese locales (`zh`, `zh-CN`, `zh-SG`, and `zh-Hans` variants) select `zh-CN`; other locales use English. Explicit `en` or `zh-CN` takes precedence.
 
 Language selection applies to this extension's UI. Pi's native UI follows its own settings; tool names, parameters, status codes, file paths, and code retain their original form.
-
-## Development
-
-```sh
-npm ci
-npm run build
-npm test
-npm run test:package
-```
-
-The extension loads TypeScript directly; `build` runs typechecking. Tests use isolated Git worktrees and deterministic model fixtures. The verified development environment is macOS with Node.js 26.5.0 and Git 2.50.1; safety tests use POSIX symbolic links and `mkfifo`.
 
 ## License
 

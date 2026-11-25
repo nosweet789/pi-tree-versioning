@@ -90,7 +90,7 @@ test("depth choices are workspace-specific, merge across runtimes, and preserve 
       first.session.prompt("/tree-versioning-repository-depth 1"),
       second.session.prompt("/tree-versioning-repository-depth 2"),
       first.session.prompt("/tree-versioning-restore off"),
-      second.command("zh-CN"),
+      second.runLanguageCommand("zh-CN"),
     ]);
     await first.session.reload();
     await first.session.prompt("/tree-versioning-repository-depth");

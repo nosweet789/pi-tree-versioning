@@ -189,23 +189,30 @@ test("an unwritable enrolled repository blocks all planned restoration writes du
   } finally { await chmod(nested, 0o700); dispose(app.session); }
 });
 
-test("a busy preference lock fails without stealing the lock or changing saved choices", async () => {
+for (const [locale, busy, recovery, saved] of [
+  ["en", /lock is busy or stale/, /stop all pi processes/i, /search depth saved/],
+  ["zh-CN", /偏好锁.*忙/, /停止.*pi 进程/, /搜索深度已保存/],
+] as const) test(`a busy preference lock explains recovery in ${locale} and fails closed without stealing the lock`, async () => {
   const workspace = await fixture();
   const app = await load(workspace);
   const path = join(workspace.agentDir, "tree-versioning", "preferences.json");
   const lock = path + ".lock";
   try {
-    await app.command("en");
+    await app.session.prompt("/tree-versioning-language " + locale);
     const before = await readFile(path, "utf8");
     await mkdir(lock);
     await app.session.prompt("/tree-versioning-repository-depth 1");
     assert.equal(app.notices.at(-1)!.type, "error");
-    assert.match(app.notices.at(-1)!.message, /lock is busy or stale/);
+    const message = app.notices.at(-1)!.message;
+    assert.match(message, busy);
+    assert.match(message, recovery);
+    assert.ok(message.includes(lock));
+    assert.deepEqual((await app.query("tree_versioning_status")).structuredContent, { restoreEnabled: false });
     assert.equal(await readFile(path, "utf8"), before);
     await access(lock);
     await rm(lock, { recursive: true });
     await app.session.prompt("/tree-versioning-repository-depth 1");
-    assert.match(app.notices.at(-1)!.message, /search depth saved/);
+    assert.match(app.notices.at(-1)!.message, saved);
   } finally { await rm(lock, { recursive: true, force: true }); dispose(app.session); }
 });
 
@@ -213,7 +220,7 @@ test("simultaneous processes preserve workspace depths and the restoration choic
   const workspace = await fixture();
   const other = { ...await fixture(), agentDir: workspace.agentDir };
   const initial = await load(workspace);
-  try { await initial.command("en"); } finally { dispose(initial.session); }
+  try { await initial.runLanguageCommand("en"); } finally { dispose(initial.session); }
   const barrier = join(workspace.root, "barrier");
   await mkdir(barrier);
   const execute = promisify(execFile);

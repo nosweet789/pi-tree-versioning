@@ -8,7 +8,7 @@ export const statusOutput = Type.Object({ restoreEnabled: Type.Boolean() });
 export const diffParameters = Type.Object({
   scope: Type.Optional(Type.Unsafe<"workspace" | "turn" | "session">(StringEnum(["workspace", "turn", "session"], { description: "workspace (default): saved state to disk; turn: previous checkpoint to selected round; session: baseline to current saved state." }))),
   checkpointId: Type.Optional(Type.String({ description: "For turn scope only. Defaults to the nearest checkpoint on the current ancestry." })),
-  files: Type.Optional(Type.Array(Type.String({ description: "Exact outer-workspace-relative file path, including any nested repository prefix." }))),
+  files: Type.Optional(Type.Array(Type.String({ description: "Exact outer-workspace-relative path as reported, including nested prefixes and ./bytes:<hex> components. A literal path at either endpoint takes precedence over @ shorthand." }))),
 });
 export type DiffInput = Static<typeof diffParameters>;
 

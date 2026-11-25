@@ -13,7 +13,7 @@ test("baseline contents, language, and the disabled restoration choice survive a
   let expected: unknown;
   let sessionFile: string;
   try {
-    await app.command("zh-CN");
+    await app.runLanguageCommand("zh-CN");
     await app.session.prompt("/tree-versioning-restore off");
     app.manager.appendMessage({ role: "user", content: "Persist session", timestamp: Date.now() });
     sessionFile = app.manager.getSessionFile()!;

@@ -13,11 +13,11 @@ test("both query contracts remain structured, read-only, and language-independen
     await useModel(app, () => responseStream({ content: [{ type: "text", text: "Done." }] }));
     await writeFile(join(testWorkspace.cwd, "中文-path.txt"), "original text\n");
     await app.session.prompt("Record a round.");
-    await app.command("en");
+    await app.runLanguageCommand("en");
     const entries = app.manager.getEntries();
     const catalog = await app.checkpoints();
     const comparisons = await Promise.all(["workspace", "turn", "session"].map(scope => app.diff({ scope })));
-    await app.command("zh-CN");
+    await app.runLanguageCommand("zh-CN");
     const preferencePath = join(testWorkspace.agentDir, "tree-versioning", "preferences.json");
     const preference = await readFile(preferencePath, "utf8");
     const localizedCatalog = await app.checkpoints();

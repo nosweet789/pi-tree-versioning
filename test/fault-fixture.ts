@@ -7,6 +7,12 @@ import { basename, dirname, join } from "node:path";
 import type { TestContext } from "node:test";
 import type { Fixture } from "./harness.ts";
 
+/** Keep named ESM imports in sync with a test's temporary Node built-in method. */
+export function syncBuiltinMock(t: TestContext, mocked: { mock: { restore(): void } }) {
+  syncBuiltinESMExports();
+  t.after(() => { mocked.mock.restore(); syncBuiltinESMExports(); });
+}
+
 export function snapshotDirectory(workspace: Fixture, sessionId: string) {
   return join(workspace.agentDir, "tree-versioning", sessionId);
 }
@@ -59,9 +65,20 @@ export function beforeSnapshotPublication(t: TestContext, artifact: "checkpoint"
     }
     return link(from, to);
   });
-  syncBuiltinESMExports();
-  t.after(() => { mocked.mock.restore(); syncBuiltinESMExports(); });
+  syncBuiltinMock(t, mocked);
   return (directory: string, run: () => Promise<void>) => { fault = { directory, run }; };
+}
+
+/** Run child activity after validating the copied branch, before publishing its independent history. */
+export function beforeInheritancePublication(t: TestContext, workspace: Fixture, run: () => Promise<void>) {
+  const storage = join(workspace.agentDir, "tree-versioning");
+  const rename = fsPromises.rename;
+  const mocked = t.mock.method(fsPromises, "rename", async (...args: Parameters<typeof rename>) => {
+    const source = args[0];
+    if (typeof source === "string" && dirname(source) === storage && basename(source).startsWith(".inherit-")) await run();
+    return rename(...args);
+  });
+  syncBuiltinMock(t, mocked);
 }
 
 function digest(value: unknown) { return createHash("sha256").update(JSON.stringify(value)).digest("hex"); }
@@ -87,16 +104,15 @@ export async function damageCheckpoint(workspace: Fixture, sessionId: string, ch
 }
 
 export function failWorkspaceWrite(t: TestContext, path: string) {
-  const write = fs.writeFileSync;
+  const open = fs.openSync;
   let injected = false;
-  const mocked = t.mock.method(fs, "writeFileSync", (...args: Parameters<typeof fs.writeFileSync>) => {
-    if (args[0] === path) {
+  const mocked = t.mock.method(fs, "openSync", (...args: Parameters<typeof fs.openSync>) => {
+    if (args[0] === path && args[1] === "wx") {
       injected = true;
       throw Object.assign(new Error("Simulated disk write failure"), { code: "EIO" });
     }
-    return write(...args);
+    return open(...args);
   });
-  syncBuiltinESMExports();
-  t.after(() => { mocked.mock.restore(); syncBuiltinESMExports(); });
+  syncBuiltinMock(t, mocked);
   return () => injected;
 }

@@ -1,21 +1,29 @@
+import { parseSessionEntries } from "@earendil-works/pi-coding-agent";
 import type { CustomEntry, SessionEntry, SessionShutdownEvent, SessionStartEvent } from "@earendil-works/pi-coding-agent";
 import { isUtf8 } from "node:buffer";
-import { accessSync, constants, lstatSync, mkdirSync, readdirSync, realpathSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync, type BigIntStats } from "node:fs";
+import { accessSync, closeSync, constants, fchmodSync, lstatSync, mkdirSync, openSync, readdirSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync, type BigIntStats } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { link, lstat, mkdir, mkdtemp, open, readlink, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { formatPatch, structuredPatch } from "diff";
+import { coverageAt, coverageOf, isBaselineCoverage, projectCoverage, type BaselineCoverage } from "./baseline-coverage.ts";
+import { replaceJson } from "./atomic-json.ts";
 import { VersioningError, type ErrorCode } from "./errors.ts";
-import { canonicalLocation, isWithin } from "./paths.ts";
+import { canonicalLocation, isWithin, realLocationSync, statIfPresent } from "./paths.ts";
+import { joinPath, nativePath, parentPath, pathComponents, pathFromBytes } from "./path-bytes.ts";
 import { discoverRepositories, findWorkspaceRoot, isRepositoryScope, repositoryCoverage, validPath, workspaceRoot, workspaceScope, type RepositoryScope } from "./repositories.ts";
 
 export interface SessionPosition {
   sessionId: string;
   cwd: string;
   sessionFile?: string;
+  sessionCreatedAt?: string;
   leafId: string | null;
   entries: readonly SessionEntry[];
 }
+
+type SessionLocation = Pick<SessionPosition, "sessionId" | "cwd" | "sessionFile">;
+type BaselineOwner = SessionLocation & Partial<Pick<SessionPosition, "entries">>;
 
 interface ForkIntent {
   sessionId: string;
@@ -23,25 +31,64 @@ interface ForkIntent {
   position: "before" | "at";
 }
 
-interface ForkTransfer {
+interface LegacyForkTransfer {
   source: SessionPosition;
   intent: ForkIntent;
   targetSessionFile?: string;
 }
 
-type ForkAttempt =
-  | { kind: "no-history"; sessionId: string }
-  | { kind: "transfer"; sessionId: string; token: string };
+interface ForkLabel { id: string; labelKey: string; stamp?: string }
+type ForkNode = string | ForkLabel;
+interface ForkPath {
+  position: ForkIntent["position"];
+  branch: ForkNode[];
+  skipRestore?: true;
+  copiedLeafId?: string | null;
+  unflushedLabels?: UnflushedLabels;
+  continuationIds: string[];
+  checkpoints: Checkpoint[];
+}
+interface ForkTransfer extends ForkPath {
+  version: 2;
+  source: SessionLocation;
+  targetSessionFile?: string;
+  baselineId: string;
+  alternatives?: ForkPath[];
+}
+type ForkReceipt = ForkTransfer | LegacyForkTransfer;
+
+class InvalidForkReceipt extends VersioningError {
+  constructor(message: string) { super("snapshot_unavailable", message); }
+}
+
+class CopyMismatch extends InvalidForkReceipt {}
+
+interface ForkCandidate {
+  intent: ForkIntent;
+  permit?: RestorePermit;
+  entryCountBeforeFork: number;
+}
+
+export interface RestorePermit { allowed: boolean }
 
 type TransientFork =
+  | { kind: "file"; sourceFile?: string; targetFile: string; permit: RestorePermit; fallback?: ForkTransfer }
   | { kind: "no-history"; sourceFile?: string; targetFile?: string }
-  | { kind: "ephemeral"; transfer: ForkTransfer; childSessionId?: string };
+  | { kind: "ephemeral"; transfer: ForkReceipt; childSessionId?: string; permit?: RestorePermit };
 
 // Pi reloads the extension module with each replacement. Only file-backed history
 // needs a durable receipt; skipped and ephemeral forks can hand off in this process.
 const forkHandoffsKey = Symbol.for("pi-tree-versioning.fork-handoffs");
-const processState = globalThis as typeof globalThis & { [forkHandoffsKey]?: Map<string, TransientFork> };
+interface PendingOrigin { sourceFile?: string | null; receipt?: ForkTransfer }
+const pendingOriginsKey = Symbol.for("pi-tree-versioning.pending-origins");
+const processState = globalThis as typeof globalThis & {
+  [forkHandoffsKey]?: Map<string, TransientFork>;
+  [pendingOriginsKey]?: Map<string, PendingOrigin>;
+};
 const forkHandoffs = processState[forkHandoffsKey] ??= new Map<string, TransientFork>();
+// Remember this exact child until publication succeeds, even if a mount swap
+// hides a marker already written elsewhere. Retain compact receipts only.
+const pendingOrigins = processState[pendingOriginsKey] ??= new Map<string, PendingOrigin>();
 
 interface ComparisonRequest { scope?: string; checkpointId?: string; files?: string[] }
 export type RecordedDiff = Awaited<ReturnType<SessionFiles["diff"]>> | {
@@ -82,9 +129,10 @@ interface FileSnapshot extends SnapshotIdentity {
 }
 
 interface Snapshot extends FileSnapshot {
-  version: 1 | 2;
+  version: 1 | 2 | 4;
   baseline: { id: string; capturedAt: string; anchorId: string | null };
   priorEntryIds: string[];
+  projectedCoverage?: BaselineCoverage;
   inheritedCheckpoints?: Checkpoint[];
 }
 
@@ -138,6 +186,68 @@ function isDigest(value: unknown): value is string {
   return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
 }
 
+function decodeForkReceipt(data: string): ForkReceipt {
+  let saved;
+  try { saved = JSON.parse(data); } catch { throw new InvalidForkReceipt("Unreadable fork receipt."); }
+  if (saved && typeof saved === "object") {
+    if ("version" in saved) {
+      const { integrity, ...transfer } = saved;
+      if (transfer.version === 2 && integrity === checksum(JSON.stringify(transfer))) return transfer as ForkTransfer;
+    } else if (Array.isArray(saved.source?.entries) && saved.intent) return saved as LegacyForkTransfer;
+  }
+  throw new InvalidForkReceipt("Invalid fork receipt or integrity checksum.");
+}
+
+function forkLanding(entry: SessionEntry | undefined, position: ForkIntent["position"]) {
+  if (position === "at") return entry?.id;
+  if (position === "before" && entry?.type === "message" && entry.message.role === "user") return entry.parentId;
+  return undefined;
+}
+
+function isFileHistoryEntry(entry: SessionEntry) {
+  return entry.type === "custom" && (entry.customType === "tree-versioning.baseline" || entry.customType === checkpointEntryType);
+}
+
+type NativeLabel = Extract<SessionEntry, { type: "label" }>;
+
+interface UnflushedLabels {
+  stableLabelKeys: string[];
+  possibleSourceStamps: string[];
+  sourceMayStillChange: boolean;
+}
+
+// A conversation-free copy may have no JSONL file. Only labels changed between
+// the before-fork and shutdown hooks have an unknown state at the copy point.
+function unflushedLabels(entries: readonly SessionEntry[], beforeFork: number, branch: ForkNode[], sourceMayStillChange: boolean): UnflushedLabels {
+  const retained = new Set(branch.filter(node => typeof node === "string"));
+  const active = new Map<string, NativeLabel>();
+  const changed = new Set<string>();
+  const possibleSourceStamps = new Set<string>();
+  for (const [index, entry] of entries.entries()) {
+    if (entry.type !== "label" || !retained.has(entry.targetId)) continue;
+    if (index >= beforeFork) {
+      const previous = active.get(entry.targetId);
+      if ((previous?.label || undefined) !== (entry.label || undefined)) changed.add(entry.targetId);
+      if (previous) possibleSourceStamps.add(labelStamp(previous));
+      if (entry.label) possibleSourceStamps.add(labelStamp(entry));
+    }
+    if (entry.label) active.set(entry.targetId, entry);
+    else active.delete(entry.targetId);
+  }
+  const stableLabelKeys = [...active.values()].filter(entry => !changed.has(entry.targetId)).map(labelKey);
+  return { stableLabelKeys, possibleSourceStamps: [...possibleSourceStamps], sourceMayStillChange };
+}
+
+function labelKey(entry: NativeLabel) {
+  return checksum(JSON.stringify([entry.targetId, entry.label]));
+}
+
+// Pi gives a recreated label a new ID and parent but preserves the source
+// timestamp. Keep only a digest, not user label text, in the handoff.
+function labelStamp(entry: NativeLabel) {
+  return checksum(JSON.stringify([entry.targetId, entry.label, entry.timestamp]));
+}
+
 function checkpointName(checkpoint: Checkpoint) { return `checkpoint-${checkpoint.id}.json`; }
 function fileStateName(digest: string) { return `file-state-${digest}.json`; }
 function checkpointPathsName(checkpoint: Checkpoint) { return `capture-paths-${checkpoint.id}.json`; }
@@ -163,9 +273,11 @@ function parseSnapshot(text: string, kind: "checkpoint"): StoredCheckpoint;
 function parseSnapshot(text: string, kind: "baseline" | "checkpoint"): Snapshot | StoredCheckpoint {
   const { integrity, ...value } = JSON.parse(text);
   const reference = kind === "checkpoint" && value.version === 3;
+  const projected = kind === "baseline" && value.version === 4;
   const hasScope = value.repositoryScope !== undefined;
-  if (integrity !== checksum(JSON.stringify(value)) || (!reference && ![1, 2].includes(value.version)) ||
-      (value.version === 2 || (reference && hasScope) ? !isRepositoryScope(value.repositoryScope) : hasScope) ||
+  if (integrity !== checksum(JSON.stringify(value)) || (!reference && !projected && ![1, 2].includes(value.version)) ||
+      (projected ? !isBaselineCoverage(value.projectedCoverage) : value.projectedCoverage !== undefined) ||
+      (value.version === 2 || ((reference || projected) && hasScope) ? !isRepositoryScope(value.repositoryScope) : hasScope) ||
       typeof value.sessionId !== "string" || typeof value.workspaceRoot !== "string" ||
       (kind === "checkpoint" ? !isCheckpoint(value.checkpoint) :
         typeof value.baseline?.id !== "string" || typeof value.baseline?.capturedAt !== "string" ||
@@ -216,23 +328,24 @@ async function capture(root: string, repositories?: RepositoryScope, knownPaths:
   }
 }
 
-async function collect(root: string, scope?: Awaited<ReturnType<typeof workspaceScope>>): Promise<Record<string, FileState>> {
-  scope ??= await workspaceScope(root);
+async function collect(root: string, scope: Awaited<ReturnType<typeof workspaceScope>>): Promise<Record<string, FileState>> {
   const files: Record<string, FileState> = Object.create(null);
   for (const path of scope.paths) {
-    const segments = path.split("/");
     if (!validPath(path)) continue;
+    const segments = pathComponents(path);
     try {
       let parent = root;
       let blocked = false;
       for (const segment of segments.slice(0, -1)) {
-        parent = join(parent, segment);
-        const stat = await lstat(parent);
-        if (!stat.isDirectory()) { blocked = true; break; }
+        parent = joinPath(parent, segment);
+        const stat = await statIfPresent(parent);
+        if (!stat?.isDirectory()) { blocked = true; break; }
       }
       if (blocked || await scope.excludes(path)) continue;
-      const absolutePath = join(root, path);
-      const stat = await lstat(absolutePath);
+      const location = joinPath(root, path);
+      const stat = await statIfPresent(location);
+      if (!stat) continue;
+      const absolutePath = nativePath(location);
       if (stat.isSymbolicLink()) {
         const targetBytes = await readlink(absolutePath, { encoding: "buffer" });
         const targetEncoding = isUtf8(targetBytes) ? "utf8" : "base64";
@@ -256,9 +369,23 @@ function bytes(state: FileState | undefined): Buffer {
   return state?.kind === "file" ? Buffer.from(state.content, "base64") : Buffer.from(state?.target ?? "", state?.targetEncoding ?? "utf8");
 }
 
+function sameFileState(left: FileState | undefined, right: FileState | undefined): boolean {
+  if (left === right) return true;
+  if (left?.kind === "file" && right?.kind === "file") {
+    return left.executable === right.executable && left.content === right.content;
+  }
+  return left?.kind === "symlink" && right?.kind === "symlink" &&
+    (left.targetEncoding === right.targetEncoding ? left.target === right.target : bytes(left).equals(bytes(right)));
+}
+
 function describe(state: FileState | undefined) {
   if (!state) return null;
   return state.kind === "symlink" ? state : { kind: state.kind, size: bytes(state).length, executable: state.executable };
+}
+
+function requireRelativeFilter(path: string) {
+  if (!validPath(path)) throw new VersioningError("invalid_request", "File filters must be safe repository-relative paths.");
+  return path;
 }
 
 function compare(path: string, before: FileState | undefined, after: FileState | undefined) {
@@ -277,15 +404,19 @@ function compare(path: string, before: FileState | undefined, after: FileState |
 }
 
 function applySnapshot(root: string, current: Record<string, FileState>, target: Record<string, FileState>) {
-  if (!lstatSync(root).isDirectory() || realpathSync(root) !== root) throw new Error("Workspace root changed before restoration.");
+  const nativeRoot = nativePath(root);
+  if (!lstatSync(nativeRoot).isDirectory() || realLocationSync(nativeRoot) !== root) {
+    throw new Error("Workspace root changed before restoration.");
+  }
+  const workspacePath = (path: string) => nativePath(joinPath(root, path));
   const statAt = (path: string) => {
-    try { return lstatSync(join(root, path)); }
+    try { return lstatSync(workspacePath(path)); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   };
   const directories = new Set<string>();
   const inspectDirectory = (path: string) => {
-    for (const name of readdirSync(join(root, path))) {
-      const child = path + "/" + name;
+    for (const name of readdirSync(workspacePath(path), { encoding: "buffer" })) {
+      const child = path + "/" + pathFromBytes(name);
       if (!validPath(child)) throw new Error(`Restore would remove protected content: ${child}`);
       const stat = statAt(child)!;
       if (stat.isDirectory()) inspectDirectory(child);
@@ -297,7 +428,7 @@ function applySnapshot(root: string, current: Record<string, FileState>, target:
   for (const path of Object.keys(target)) {
     let parent = "";
     let parentNeedsCreation = false;
-    for (const segment of path.split("/").slice(0, -1)) {
+    for (const segment of pathComponents(path).slice(0, -1)) {
       parent = parent ? parent + "/" + segment : segment;
       if (parent in target) throw new Error(`Conflicting snapshot paths: ${path}`);
       if (parentNeedsCreation) continue;
@@ -314,45 +445,56 @@ function applySnapshot(root: string, current: Record<string, FileState>, target:
   }
   // Check permissions for every planned mutation before writing in any repository.
   for (const path of new Set([...directories, ...Object.keys(current), ...Object.keys(target)])) {
-    if (!directories.has(path) && JSON.stringify(current[path]) === JSON.stringify(target[path])) continue;
-    let parent = dirname(join(root, path));
+    if (!directories.has(path) && sameFileState(current[path], target[path])) continue;
+    let parent = parentPath(joinPath(root, path));
     while (true) {
-      try { if (lstatSync(parent).isDirectory()) break; }
+      try { if (lstatSync(nativePath(parent)).isDirectory()) break; }
       catch (error) { if (!["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error; }
-      const next = dirname(parent);
+      const next = parentPath(parent);
       if (next === parent) throw new Error("No accessible restoration parent: " + path);
       parent = next;
     }
-    accessSync(parent, constants.W_OK | constants.X_OK);
+    accessSync(nativePath(parent), constants.W_OK | constants.X_OK);
   }
   // The mutation window is synchronous: host navigation or runtime replacement cannot
   // interleave these writes. External concurrent filesystem writers are not supported.
   for (const path of Object.keys(current).sort((a, b) => b.split("/").length - a.split("/").length)) {
-    if (!(path in target)) unlinkSync(join(root, path));
+    if (!(path in target)) unlinkSync(workspacePath(path));
   }
-  for (const directory of directories) rmdirSync(join(root, directory));
+  for (const directory of directories) rmdirSync(workspacePath(directory));
   for (const [path, state] of Object.entries(target)) {
-    if (JSON.stringify(current[path]) === JSON.stringify(state)) continue;
+    if (sameFileState(current[path], state)) continue;
     let parent = root;
-    for (const segment of path.split("/").slice(0, -1)) {
-      parent = join(parent, segment);
-      try { mkdirSync(parent); }
+    for (const segment of pathComponents(path).slice(0, -1)) {
+      parent = joinPath(parent, segment);
+      const location = nativePath(parent);
+      try { mkdirSync(location); }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
-      if (!lstatSync(parent).isDirectory()) throw new Error(`Unsafe restore parent: ${path}`);
+      if (!lstatSync(location).isDirectory()) throw new Error(`Unsafe restore parent: ${path}`);
     }
-    const absolute = join(root, path);
+    const absolute = workspacePath(path);
     // Never truncate an existing inode: it may be a hard link outside the workspace.
-    try { unlinkSync(absolute); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    const existing = statAt(path);
+    if (existing) unlinkSync(absolute);
     if (state.kind === "symlink") symlinkSync(bytes(state), absolute);
-    else writeFileSync(absolute, bytes(state), { flag: "wx", mode: state.executable ? 0o755 : 0o644 });
+    else {
+      // The snapshot owns the executable flag, not the live file's access policy.
+      // Without a regular predecessor there are no permission bits to inherit.
+      const mode = existing?.isFile() ? existing.mode : (0o600 & ~process.umask());
+      const executeBits = state.executable ? (mode & 0o111) || ((mode & 0o444) >> 2) || 0o100 : 0;
+      const fd = openSync(absolute, "wx", 0o600);
+      try {
+        writeFileSync(fd, bytes(state));
+        fchmodSync(fd, (mode & 0o666) | executeBits);
+      } finally { closeSync(fd); }
+    }
   }
 }
 
 /** Owns file collection, persistence, history coverage, comparisons, restoration, and inheritance. */
 export class SessionFiles {
-  private forkAttempt?: ForkAttempt;
-  private inherited?: { sessionId: string; checkpoints: readonly Checkpoint[] };
+  private forkCandidates = new Map<string | null, ForkCandidate>();
+  private inherited?: { sessionId: string; baselineId: string; workspaceRoot: string; checkpoints: Checkpoint[] };
 
   constructor(private readonly storageDir: string) {}
 
@@ -528,26 +670,47 @@ export class SessionFiles {
     }
   }
 
-  async prepareFork(position: SessionPosition, entryId: string, forkPosition: "before" | "at") {
-    this.forkAttempt = undefined;
-    const baseline = await this.readBaseline(position).catch(error => {
-      if (error instanceof VersioningError && error.code === "no_baseline") return undefined;
-      throw error;
+  private forkPath(source: SessionPosition, intent: ForkIntent, inheritedCheckpoints?: Checkpoint[]): ForkPath {
+    const { sessionId } = source;
+    const entries = new Map(source.entries.map(entry => [entry.id, entry]));
+    const landing = forkLanding(entries.get(intent.entryId), intent.position);
+    if (landing === undefined || intent.sessionId !== sessionId) throw new InvalidForkReceipt("Invalid fork intent.");
+    const branchIds = this.branchAt(source, landing);
+    const branch = branchIds.map(id => {
+      const entry = entries.get(id)!;
+      return entry.type === "label" ? { id, labelKey: labelKey(entry), stamp: labelStamp(entry) } : id;
     });
-    if (!baseline) {
-      this.forkAttempt = { kind: "no-history", sessionId: position.sessionId };
-      return;
+    // A longer native copy can start with the same retained path. Remember only
+    // its possible first extra IDs, so child startup entries cannot disguise one.
+    const retained = branch.filter((node): node is string => typeof node === "string");
+    const parents = new Set<string | null>([retained.at(-1) ?? null]);
+    const continuationIds: string[] = [];
+    for (const entry of source.entries) {
+      if (!parents.has(entry.parentId)) continue;
+      if (entry.type === "label") parents.add(entry.id);
+      else continuationIds.push(entry.id);
     }
-    // The handoff concerns immutable history. The child validates Git separately.
-    await this.savedWorkspaceDirectory(position, baseline);
-    await this.assertExternalPersistence(position, baseline.workspaceRoot);
-    const token = randomUUID();
-    const path = await this.storagePath(position.sessionId, true, "fork-" + token + ".json");
-    await writeFile(path, JSON.stringify({ sessionId: position.sessionId, entryId, position: forkPosition }), { flag: "wx", mode: 0o600 });
-    this.forkAttempt = { kind: "transfer", sessionId: position.sessionId, token };
+    const checkpoints = this.checkpointRecords(source, { inheritedCheckpoints }, new Set(branchIds))
+      .map(({ id, nodeId, capturedAt }) => ({ id, nodeId, capturedAt }));
+    return { position: intent.position, branch, continuationIds, checkpoints };
   }
 
-  async shutdown(position: SessionPosition, event: SessionShutdownEvent) {
+  prepareFork(position: SessionPosition, entryId: string, forkPosition: "before" | "at", permit?: RestorePermit) {
+    const landing = forkLanding(position.entries.find(entry => entry.id === entryId), forkPosition);
+    if (landing === undefined) return;
+    const candidates = this.forkCandidates;
+    // Pi does not report another hook's cancellation. Keep one candidate per
+    // native landing until shutdown; a later attempt cannot upgrade an earlier
+    // one's authority. A clone and a fork can have the very same copied path.
+    const previous = candidates.get(landing);
+    const authorized = forkPosition === "before" && (!previous || previous.permit === permit);
+    candidates.set(landing, { intent: { sessionId: position.sessionId, entryId, position: forkPosition },
+      permit: authorized ? permit : undefined,
+      entryCountBeforeFork: Math.min(previous?.entryCountBeforeFork ?? position.entries.length, position.entries.length) });
+  }
+
+  async shutdown(position: SessionPosition, event: SessionShutdownEvent, permit: RestorePermit) {
+    if (event.reason !== "reload" && !position.sessionFile) pendingOrigins.delete(this.originPath(position.sessionId));
     if (event.reason !== "fork") {
       if (event.reason !== "reload") this.discardForkHandoff(position);
       return;
@@ -555,36 +718,85 @@ export class SessionFiles {
     const targetSessionFile = event.targetSessionFile;
     const handoffKey = this.handoffKey(position.cwd);
     forkHandoffs.delete(handoffKey);
-    const attempt = this.forkAttempt;
-    this.forkAttempt = undefined;
-    if (!attempt || attempt.sessionId !== position.sessionId) return;
-    if (attempt.kind === "no-history") {
+    const candidates = this.forkCandidates;
+    this.forkCandidates = new Map();
+    if (!candidates.size) return;
+    // Establish the history owner only after Pi accepts the copy. All requests
+    // (including a clone's veto) have already been registered without storage I/O.
+    // A child can own history without carrying any native extension records.
+    // A missing mount at shutdown must not turn that known owner into "no history".
+    const known = this.inherited?.sessionId === position.sessionId ? this.inherited : undefined;
+    const owner = known ?? await this.readBaseline(position).then(snapshot => ({
+      baselineId: snapshot.baseline.id, workspaceRoot: snapshot.workspaceRoot, checkpoints: snapshot.inheritedCheckpoints,
+    })).catch(error => {
+      if (error instanceof VersioningError && error.code === "no_baseline") return undefined;
+      throw error;
+    });
+    if (!owner) {
       forkHandoffs.set(handoffKey, { kind: "no-history", sourceFile: position.sessionFile, targetFile: targetSessionFile });
       return;
     }
-    const source = await this.storagePath(position.sessionId, false, "fork-" + attempt.token + ".json");
-    const intent = JSON.parse(await this.readRegularFile(source)) as ForkIntent;
-    const transfer: ForkTransfer = { source: position, intent, targetSessionFile };
+    await this.savedWorkspaceDirectory(position, owner);
+    await this.assertExternalPersistence(position, owner.workspaceRoot);
+    const paths: ForkPath[] = [];
+    let copiedLeaf: Promise<string | undefined> | undefined;
+    for (const candidate of candidates.values()) {
+      const path = this.forkPath(position, candidate.intent, owner.checkpoints);
+      if (candidate.permit !== permit || !permit.allowed) path.skipRestore = true;
+      if (typeof path.branch.at(-1) === "object") {
+        if (targetSessionFile) copiedLeaf ??= this.readCopiedLeaf(targetSessionFile);
+        const leafId = await copiedLeaf;
+        if (leafId !== undefined) path.copiedLeafId = leafId;
+        else path.unflushedLabels = unflushedLabels(position.entries, targetSessionFile ? candidate.entryCountBeforeFork : 0,
+          path.branch, !targetSessionFile);
+      }
+      paths.push(path);
+    }
+    const [first, ...alternatives] = paths;
+    const { sessionId, cwd, sessionFile } = position;
+    const transfer: ForkTransfer = { ...first, version: 2, source: { sessionId, cwd, sessionFile },
+      targetSessionFile, baselineId: owner.baselineId, ...(alternatives.length ? { alternatives } : {}) };
     if (!targetSessionFile) {
-      // Capture the settled source before pi reuses the ephemeral session manager.
-      await rm(source);
-      forkHandoffs.set(handoffKey, { kind: "ephemeral", transfer });
+      forkHandoffs.set(handoffKey, { kind: "ephemeral", transfer, permit });
       return;
     }
     const destination = this.transferPath(targetSessionFile);
-    const temporary = destination + "." + attempt.token + ".tmp";
+    const fileHandoff = { kind: "file" as const, sourceFile: position.sessionFile, targetFile: targetSessionFile, permit };
+    forkHandoffs.set(destination, { ...fileHandoff, fallback: transfer });
     try {
-      await writeFile(temporary, JSON.stringify(transfer), { flag: "wx", mode: 0o600 });
-      await rename(temporary, destination);
-      await rm(source);
-    } finally { await rm(temporary, { force: true }); }
+      if (!(await lstat(this.storageDir)).isDirectory()) return "memory-only" as const;
+      await replaceJson(destination, { ...transfer, integrity: checksum(JSON.stringify(transfer)) });
+    } catch {
+      // Leave the in-process copy available. Only the child can report the
+      // outcome of inheritance or restoration.
+      return "memory-only" as const;
+    }
+    // Later shutdown hooks can still revoke authorization.
+    if (paths.some(path => path.position === "before" && !path.skipRestore)) forkHandoffs.set(destination, fileHandoff);
+    else forkHandoffs.delete(destination);
+  }
+
+  private async readCopiedLeaf(childFile: string) {
+    // For a flushed copy, Pi wrote the actual label IDs before source shutdown.
+    // Only the final native entry is needed; never put session bodies in the receipt.
+    const handle = await open(childFile, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+      .catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; });
+    if (!handle) return;
+    try {
+      if (!(await handle.stat()).isFile()) throw new InvalidForkReceipt("Expected a regular native session file.");
+      let lastRow = "";
+      for await (const row of handle.readLines()) if (row) lastRow = row;
+      const [tip] = parseSessionEntries(lastRow);
+      if (!tip || tip.type === "session" || typeof tip.id !== "string") throw new InvalidForkReceipt("Missing native copy tip.");
+      return tip.id;
+    } finally { await handle.close(); }
   }
 
   private handoffKey(cwd: string) {
     return JSON.stringify([this.storageDir, cwd]);
   }
 
-  private pendingEphemeralFork(position: SessionPosition) {
+  private pendingEphemeralFork(position: SessionLocation) {
     const handoff = forkHandoffs.get(this.handoffKey(position.cwd));
     return handoff?.kind === "ephemeral" && handoff.childSessionId === position.sessionId ? handoff : undefined;
   }
@@ -594,13 +806,14 @@ export class SessionFiles {
   }
 
   private claimForkHandoff(position: SessionPosition, event: SessionStartEvent) {
-    const key = this.handoffKey(position.cwd);
+    const fileKey = position.sessionFile && this.transferPath(position.sessionFile);
+    const key = fileKey && forkHandoffs.has(fileKey) ? fileKey : this.handoffKey(position.cwd);
     const handoff = forkHandoffs.get(key);
     if (!handoff) return undefined;
     if (handoff.kind === "ephemeral" && handoff.childSessionId === position.sessionId && event.reason === "reload") return handoff;
     forkHandoffs.delete(key);
     if (event.reason !== "fork") return undefined;
-    if (handoff.kind === "no-history") {
+    if (handoff.kind !== "ephemeral") {
       return handoff.targetFile === position.sessionFile && handoff.sourceFile === event.previousSessionFile ? handoff : undefined;
     }
     if (handoff.childSessionId || position.sessionFile || event.previousSessionFile) return undefined;
@@ -608,6 +821,10 @@ export class SessionFiles {
     handoff.childSessionId = position.sessionId;
     forkHandoffs.set(key, handoff);
     return handoff;
+  }
+
+  private originPath(sessionId: string) {
+    return this.path(sessionId, "") + ".origin.json";
   }
 
   private transferPath(sessionFile: string) {
@@ -618,15 +835,19 @@ export class SessionFiles {
     this.inherited = undefined;
     const handoff = this.claimForkHandoff(position, event);
     const fork = event.reason === "fork" && handoff?.kind !== "no-history";
-    const ephemeral = handoff?.kind === "ephemeral" ? handoff.transfer : undefined;
+    const origin = this.originPath(position.sessionId);
+    const fallback = handoff?.kind === "ephemeral" ? handoff.transfer : handoff?.kind === "file" ? handoff.fallback : undefined;
+    if (fork && !pendingOrigins.has(origin)) pendingOrigins.set(origin, { sourceFile: event.previousSessionFile ?? null,
+      receipt: fallback && "version" in fallback ? fallback : undefined });
+    const inMemoryReceipt = fallback ?? pendingOrigins.get(origin)?.receipt;
     const workspace = await findWorkspaceRoot(position.cwd).then(root => ({ root }), (error: unknown) => ({ error }));
     const root = "root" in workspace ? workspace.root : undefined;
     if (root !== undefined) await this.assertExternalPersistence(position, root);
     // File-backed receipts survive interrupted initialization and reopening.
     const receipt = event.reason !== "new" && position.sessionFile && handoff?.kind !== "no-history" ?
       await this.receiptPath(position.sessionFile) : undefined;
-    const expectsInheritance = fork || receipt !== undefined || ephemeral !== undefined;
-    const inheritance = expectsInheritance ? await this.completeInheritance(position, root, ephemeral, receipt) : undefined;
+    const expectsInheritance = pendingOrigins.has(origin) || receipt !== undefined || inMemoryReceipt !== undefined;
+    const shouldRestore = expectsInheritance && await this.completeInheritance(position, event, root, inMemoryReceipt, receipt);
     if ("error" in workspace) throw workspace.error;
     if (root === undefined) {
       // A copied or previously saved baseline must not be mistaken for a non-Git session.
@@ -639,10 +860,11 @@ export class SessionFiles {
       }
       throw new VersioningError("workspace_mismatch", "The Git workspace for existing file history is unavailable.");
     }
-    const restore = fork && inheritance?.restoreAfterFork === true;
     try {
       const existing = await this.load(position);
-      if (existing.inheritedCheckpoints?.length) this.inherited = { sessionId: position.sessionId, checkpoints: existing.inheritedCheckpoints };
+      if (existing.inheritedCheckpoints) this.inherited = { sessionId: position.sessionId, baselineId: existing.baseline.id,
+        workspaceRoot: existing.workspaceRoot, checkpoints: existing.inheritedCheckpoints };
+      const restore = shouldRestore && (handoff?.kind === "no-history" || handoff?.permit?.allowed !== false);
       return { baseline: existing.baseline, coverage: repositoryCoverage(existing.repositoryScope), created: !existing.inheritedCheckpoints && !fork && !this.hasBaselineRecord(position), workspaceRoot: root, restore };
     } catch (error) {
       if (!(error instanceof VersioningError) || error.code !== "no_baseline") throw error;
@@ -682,48 +904,208 @@ export class SessionFiles {
     });
   }
 
-  private async completeInheritance(position: SessionPosition, root: string | undefined, ephemeral?: ForkTransfer, receipt?: string) {
+  private async completeInheritance(position: SessionPosition, event: SessionStartEvent, root: string | undefined, inMemoryReceipt?: ForkReceipt, receipt?: string) {
     await mkdir(this.storageDir, { recursive: true, mode: 0o700 });
     if (!(await lstat(this.storageDir)).isDirectory()) throw new Error("Snapshot storage must not traverse symbolic links");
     // Even a failed or empty native copy must never become a new baseline on reload.
-    await writeFile(this.path(position.sessionId, "") + ".origin.json", JSON.stringify({ inherited: true }), { flag: "wx", mode: 0o600 }).catch(error => {
-      if (error.code !== "EEXIST") throw error;
-    });
-    if (await lstat(this.path(position.sessionId, "baseline.json")).catch(error => {
+    const originPath = this.originPath(position.sessionId);
+    const origin = { inherited: true, sourceFile: pendingOrigins.get(originPath)?.sourceFile };
+    const firstStart = await writeFile(originPath, JSON.stringify(origin),
+      { flag: "wx", mode: 0o600 }).then(() => true, error => {
+        if (error.code !== "EEXIST") throw error;
+        return false;
+      });
+    const published = await lstat(this.path(position.sessionId, "baseline.json")).catch(error => {
       if (error.code !== "ENOENT") throw error;
       return undefined;
-    })) return { restoreAfterFork: false };
-
-    const transfer = ephemeral ?? (receipt ? JSON.parse(await this.readRegularFile(receipt)) as ForkTransfer : undefined);
-    if (!transfer) throw new VersioningError("snapshot_unavailable", "The fork transfer is missing.");
-    // The origin marker is already durable. Consume intent before publishing snapshots.
-    if (receipt) await rm(receipt);
-    this.discardForkHandoff(position);
-    await this.inherit(position, root, transfer);
-    return { restoreAfterFork: transfer.intent.position === "before" };
+    });
+    const discard = async () => {
+      if (receipt) await rm(receipt, { force: true });
+      this.discardForkHandoff(position);
+    };
+    let restore = false;
+    if (!published) {
+      try {
+        const transfer = receipt ? decodeForkReceipt(await this.readRegularFile(receipt)) : inMemoryReceipt;
+        if (!transfer) throw new VersioningError("snapshot_unavailable", "The fork transfer is missing.");
+        const expected = firstStart ? origin : JSON.parse(await this.readRegularFile(originPath)) as typeof origin;
+        if (expected.sourceFile !== undefined && expected.sourceFile !== (transfer.source?.sessionFile ?? null)) {
+          throw new InvalidForkReceipt("The fork came from a different source session.");
+        }
+        if ("version" in transfer) pendingOrigins.set(originPath, { sourceFile: expected.sourceFile, receipt: transfer });
+        const atFork = await this.inherit(position, root, transfer);
+        restore = firstStart && event.reason === "fork" && atFork;
+      } catch (error) {
+        // A wrong source or copy is not a transient I/O failure. Keep the origin
+        // marker, not an intent that a later session start might misinterpret.
+        if (error instanceof InvalidForkReceipt) {
+          pendingOrigins.set(originPath, { sourceFile: origin.sourceFile });
+          await discard();
+        }
+        throw error;
+      }
+    }
+    await discard();
+    pendingOrigins.delete(originPath);
+    return restore;
   }
 
-  private async inherit(position: SessionPosition, availableRoot: string | undefined, { source, intent, targetSessionFile }: ForkTransfer) {
+  private matchFork(position: SessionPosition, transfer: ForkPath, requiredNodes: ReadonlySet<string | null>) {
+    const mismatch = () => new CopyMismatch("The copied native history does not match the fork destination.");
+    const bindings = new Map<string, string>();
+    const pendingLabels: ForkLabel[] = [];
+    let index = 0;
+    let tip: string | null = null;
+    // Pi re-chains the selected entries from the root, then recreates labels at
+    // the end. Match this immutable prefix independently of the current leaf.
+    for (const node of transfer.branch) {
+      if (typeof node !== "string") {
+        if (typeof node?.id !== "string" || !isDigest(node.labelKey) || node.stamp !== undefined && !isDigest(node.stamp)) throw mismatch();
+        pendingLabels.push(node);
+        continue;
+      }
+      const copied = position.entries[index++];
+      if (copied?.id !== node || copied.type === "label" || copied.parentId !== tip) throw mismatch();
+      bindings.set(node, node);
+      for (const label of pendingLabels) bindings.set(label.id, node);
+      pendingLabels.length = 0;
+      tip = node;
+    }
+    const tail = position.entries.slice(index);
+    if ((tail[0] && tail[0].type !== "label" && transfer.continuationIds.includes(tail[0].id)) || tail.some(isFileHistoryEntry)) {
+      throw mismatch();
+    }
+    const recreatedLabels = new Map<string, { id: string; stamp: string }>();
+    const needed = new Set(pendingLabels.filter(label => requiredNodes.has(label.id)).map(label => label.labelKey));
+    const unflushed = transfer.unflushedLabels;
+    if (unflushed && ![unflushed.stableLabelKeys, unflushed.possibleSourceStamps].every(keys => Array.isArray(keys) && keys.every(isDigest))) throw mismatch();
+    const stableLabelKeys = new Set(unflushed?.stableLabelKeys), possibleSourceStamps = new Set(unflushed?.possibleSourceStamps);
+    const copiedLeaf = transfer.copiedLeafId;
+    let labelTail = tail;
+    if (copiedLeaf !== undefined && pendingLabels.length) {
+      const end = copiedLeaf === tip ? 0 : tail.findIndex(entry => entry.id === copiedLeaf) + 1;
+      if (copiedLeaf !== tip && !end) throw mismatch();
+      labelTail = tail.slice(0, end);
+    }
+    let parent = tip;
+    for (const entry of labelTail) {
+      // Pi recreates resolved, nonempty labels only. A clear starts child history.
+      if (entry.type !== "label" || !entry.label || entry.parentId !== parent || !bindings.has(entry.targetId)) break;
+      parent = entry.id;
+      const key = labelKey(entry);
+      if (!needed.has(key) || recreatedLabels.has(key)) continue;
+      if (copiedLeaf === undefined && !unflushed) {
+        throw new VersioningError("snapshot_unavailable", "The fork did not identify its copied labels.");
+      }
+      if (unflushed && !stableLabelKeys.has(key)) {
+        if (!possibleSourceStamps.has(labelStamp(entry)) &&
+            (!unflushed.sourceMayStillChange || position.sessionCreatedAt && entry.timestamp > position.sessionCreatedAt)) continue;
+        if (!position.sessionCreatedAt || entry.timestamp >= position.sessionCreatedAt) {
+          throw new VersioningError("snapshot_unavailable", "Cannot distinguish a source label from startup in an unflushed copy.");
+        }
+      }
+      recreatedLabels.set(key, { id: entry.id, stamp: labelStamp(entry) });
+    }
+    // Only one source assignment per resolved label has a native replacement.
+    // Prefer its preserved timestamp, breaking ties in native assignment order.
+    const resolved = new Map<string, ForkLabel>();
+    for (const label of pendingLabels) {
+      const copy = recreatedLabels.get(label.labelKey);
+      if (copy && (copy.stamp === label.stamp || resolved.get(label.labelKey)?.stamp !== copy.stamp)) {
+        resolved.set(label.labelKey, label);
+      }
+    }
+    for (const [key, label] of resolved) bindings.set(label.id, recreatedLabels.get(key)!.id);
+    // A safe immediate fork landing may have gained host settings or another
+    // extension's startup state. A conversation or a move still owns the copied
+    // history, but it must not trigger a delayed workspace overwrite.
+    let leaf = tip;
+    const atDestination = tail.every(entry => {
+      if (entry.parentId !== leaf || !(entry.type === "model_change" || entry.type === "thinking_level_change" ||
+          entry.type === "session_info" || entry.type === "label" || entry.type === "custom" && !entry.customType.startsWith("tree-versioning."))) return false;
+      leaf = entry.id;
+      return true;
+    }) && leaf === position.leafId;
+    return { bindings, atDestination };
+  }
+
+  private copiedHistory(position: SessionPosition, baseline: Snapshot, path: ForkPath) {
+    if (!path || !["at", "before"].includes(path.position) || !Array.isArray(path.branch) ||
+        !Array.isArray(path.continuationIds) || !Array.isArray(path.checkpoints) || !path.checkpoints.every(isCheckpoint)) {
+      throw new InvalidForkReceipt("Invalid fork history.");
+    }
+    const source = coverageOf(baseline);
+    const copied = new Map<string, boolean>(), trailing = new Map<string, boolean>();
+    let covered = source.root, retainedTipCovered = covered;
+    for (const node of path.branch) {
+      const id = typeof node === "string" ? node : node.id;
+      covered = coverageAt(source, covered, id);
+      if (typeof node === "string") {
+        copied.set(id, covered);
+        retainedTipCovered = covered;
+        trailing.clear(); // Interior labels were folded onto this retained node.
+      } else trailing.set(id, covered);
+    }
+    const anchor = baseline.baseline.anchorId;
+    const required = new Set([anchor, ...path.checkpoints.map(record => record.nodeId)]);
+    if ([...trailing.values()].some(state => state !== retainedTipCovered)) {
+      for (const id of trailing.keys()) required.add(id);
+    }
+    const { bindings, atDestination } = this.matchFork(position, path, required);
+    for (const [id, state] of trailing) {
+      const nativeId = bindings.get(id);
+      if (!nativeId) continue;
+      if (copied.has(nativeId) && copied.get(nativeId) !== state) {
+        throw new VersioningError("snapshot_unavailable", "One recreated label has conflicting baseline coverage.");
+      }
+      copied.set(nativeId, state);
+    }
+    const projectedCoverage = projectCoverage(source.root, position.entries, copied);
+    const mappedAnchor = anchor === null ? undefined : bindings.get(anchor);
+    const anchorId = mappedAnchor && copied.get(mappedAnchor) ? mappedAnchor : anchor;
+    const records = path.checkpoints.flatMap(record => {
+      const nodeId = bindings.get(record.nodeId);
+      return nodeId ? [{ record, nodeId }] : [];
+    });
+    return { history: { anchorId, projectedCoverage, records }, restore: !path.skipRestore && path.position === "before" && atDestination };
+  }
+
+  private resolveFork(position: SessionPosition, baseline: Snapshot, receipt: ForkReceipt) {
+    let paths: ForkPath[];
+    if ("version" in receipt) {
+      if (receipt.version !== 2 || receipt.baselineId !== baseline.baseline.id ||
+          receipt.alternatives !== undefined && !Array.isArray(receipt.alternatives)) throw new InvalidForkReceipt("Invalid fork history.");
+      paths = [receipt, ...(receipt.alternatives ?? [])];
+    } else {
+      // Older receipts kept the source position rather than a compact path.
+      const path = this.forkPath(receipt.source, receipt.intent, baseline.inheritedCheckpoints);
+      if (typeof path.branch.at(-1) === "object") {
+        path.unflushedLabels = unflushedLabels(receipt.source.entries, 0, path.branch, !receipt.targetSessionFile);
+      }
+      paths = [path];
+    }
+    let match: ReturnType<SessionFiles["copiedHistory"]> | undefined;
+    for (const path of paths) {
+      let candidate;
+      try { candidate = this.copiedHistory(position, baseline, path); }
+      catch (error) { if (error instanceof CopyMismatch) continue; throw error; }
+      if (!match) match = candidate;
+      else {
+        if (JSON.stringify(match.history) !== JSON.stringify(candidate.history)) {
+          throw new InvalidForkReceipt("The native copy does not uniquely identify its checkpoint history.");
+        }
+        match.restore &&= candidate.restore;
+      }
+    }
+    if (!match) throw new InvalidForkReceipt("No fork request matches the copied native history.");
+    return match;
+  }
+
+  private async inherit(position: SessionPosition, availableRoot: string | undefined, receipt: ForkReceipt) {
+    const { source, targetSessionFile } = receipt;
     if (!source || typeof source.sessionId !== "string" || typeof source.cwd !== "string" ||
-        !Array.isArray(source.entries) || source.sessionId === position.sessionId ||
-        targetSessionFile !== position.sessionFile || intent?.sessionId !== source.sessionId) {
-      throw new VersioningError("snapshot_unavailable", "Invalid source session identity.");
-    }
-    const sourceEntries = new Map(source.entries.map(entry => [entry.id, entry]));
-    const childEntries = new Map(position.entries.map(entry => [entry.id, entry]));
-    const selected = sourceEntries.get(intent.entryId);
-    if (!selected || !["before", "at"].includes(intent.position) ||
-        intent.position === "before" && (selected.type !== "message" || selected.message.role !== "user")) {
-      throw new VersioningError("snapshot_unavailable", "Invalid fork intent.");
-    }
-    const target = intent.position === "at" ? selected.id : selected.parentId;
-    const sourceBranch = this.branchAt(source, target);
-    const expected = sourceBranch.filter(id => sourceEntries.get(id)!.type !== "label");
-    const actual = this.branchAt(position, position.leafId).filter(id => childEntries.get(id)!.type !== "label");
-    const startupEntries = actual.slice(expected.length).map(id => childEntries.get(id)!);
-    if (JSON.stringify(expected) !== JSON.stringify(actual.slice(0, expected.length)) ||
-        startupEntries.some(entry => entry.type !== "model_change" && entry.type !== "thinking_level_change")) {
-      throw new VersioningError("snapshot_unavailable", "The copied native history does not match the fork destination.");
+        source.sessionId === position.sessionId || targetSessionFile !== position.sessionFile) {
+      throw new InvalidForkReceipt("Invalid source session identity.");
     }
     // Copying saved snapshots needs no working files. If Git is absent, require
     // the same native cwd and retain the saved root and identities for later validation.
@@ -733,33 +1115,19 @@ export class SessionFiles {
       throw new VersioningError("workspace_mismatch", "Cannot inherit history across workspaces.");
     }
     if (availableRoot === undefined) {
-      if (await this.savedWorkspaceDirectory(source, baseline) !== await canonicalLocation(position.cwd)) {
+      if (await this.savedWorkspaceDirectory(source, baseline) !== await canonicalLocation(nativePath(position.cwd))) {
         throw new VersioningError("workspace_mismatch", "Cannot inherit history across workspaces.");
       }
       await this.assertExternalPersistence(position, root);
     }
-    const copiedNodes = new Set(position.entries.map(entry => entry.id));
-    const copiedNode = (nodeId: string) => {
-      if (copiedNodes.has(nodeId)) return nodeId;
-      const node = sourceEntries.get(nodeId);
-      if (node?.type !== "label" || !sourceBranch.includes(node.id)) return undefined;
-      // Pi removes labels from the copied chain and recreates them at its end.
-      // Prefer the first retained descendant (often our association entry), never
-      // move a saved state backwards to an earlier conversation message.
-      return sourceBranch.slice(sourceBranch.indexOf(node.id) + 1).find(id => copiedNodes.has(id)) ??
-        position.entries.find(entry => entry.type === "label" && entry.targetId === node.targetId && entry.label === node.label)?.id;
-    };
-    const anchorId = baseline.baseline.anchorId !== null && this.baselineCovers(baseline, sourceBranch)
-      ? copiedNode(baseline.baseline.anchorId) ?? baseline.baseline.anchorId : baseline.baseline.anchorId;
+    const { history: { anchorId, projectedCoverage, records }, restore } = this.resolveFork(position, baseline, receipt);
     const destination = await this.storagePath(position.sessionId, true);
     const staging = await mkdtemp(join(this.storageDir, ".inherit-"));
     try {
       const inheritedCheckpoints: Checkpoint[] = [];
       const copiedFileStates = new Map<string, string>();
       const copiedOwnedPaths = new Map<string, string>();
-      for (const record of this.checkpointRecords(source, baseline)) {
-        const nodeId = copiedNode(record.nodeId);
-        if (!nodeId) continue;
+      for (const { record, nodeId } of records) {
         const snapshot = await this.readCheckpointEnvelope(baseline, record);
         const shared = await this.readUniqueFileState(snapshot, copiedFileStates);
         // Publish a local copy, not a link to the source session's files.
@@ -773,8 +1141,8 @@ export class SessionFiles {
           { ...snapshot, checkpoint, sessionId: position.sessionId });
         inheritedCheckpoints.push(checkpoint);
       }
-      const inheritedBaseline: Snapshot = { ...baseline, sessionId: position.sessionId,
-        baseline: { ...baseline.baseline, anchorId }, inheritedCheckpoints };
+      const inheritedBaseline: Snapshot = { ...baseline, version: 4, sessionId: position.sessionId,
+        baseline: { ...baseline.baseline, anchorId }, priorEntryIds: [], projectedCoverage, inheritedCheckpoints };
       await this.publishSnapshot(join(staging, "baseline.json"), inheritedBaseline);
       // Publish the complete independent history at once, never a partial baseline.
       await rename(staging, dirname(destination));
@@ -782,28 +1150,30 @@ export class SessionFiles {
       if (error instanceof VersioningError) throw error;
       throw new VersioningError("storage_failed", String(error));
     } finally { await rm(staging, { recursive: true, force: true }); }
+    return restore;
   }
 
-  private async savedWorkspaceDirectory(position: SessionPosition, baseline: Snapshot) {
-    const directory = await canonicalLocation(position.cwd);
+  private async savedWorkspaceDirectory(position: SessionLocation, baseline: Pick<Snapshot, "workspaceRoot">) {
+    const directory = await canonicalLocation(nativePath(position.cwd));
     if (!isWithin(baseline.workspaceRoot, directory)) {
       throw new VersioningError("workspace_mismatch", "Snapshot session or workspace identity does not match.");
     }
     return directory;
   }
 
-  private async readBaseline(position: SessionPosition, stamps?: SnapshotFileStamp[]): Promise<Snapshot> {
+  private async readBaseline(position: BaselineOwner, stamps?: SnapshotFileStamp[]): Promise<Snapshot> {
     let snapshot: Snapshot;
     try {
       const path = await this.storagePath(position.sessionId);
       snapshot = parseSnapshot(await this.readRegularFile(path, stamps), "baseline");
     } catch (error) {
-      const inherited = await lstat(this.path(position.sessionId, "") + ".origin.json").catch(error => {
+      const origin = this.originPath(position.sessionId);
+      const inherited = pendingOrigins.has(origin) || await lstat(origin).catch(error => {
         if (error.code !== "ENOENT") throw error;
         return undefined;
       });
-      const recordedHistory = position.entries.some(entry => entry.type === "custom" &&
-        (entry.customType === "tree-versioning.baseline" || entry.customType === checkpointEntryType));
+      // A receipt names a known baseline owner without retaining its native entries.
+      const recordedHistory = position.entries === undefined || position.entries.some(isFileHistoryEntry);
       const missing = (error as NodeJS.ErrnoException).code === "ENOENT" && !recordedHistory && !inherited;
       const pending = missing && (position.sessionFile ? await this.receiptPath(position.sessionFile) : this.pendingEphemeralFork(position));
       throw new VersioningError(
@@ -817,13 +1187,13 @@ export class SessionFiles {
     return snapshot;
   }
 
-  private async assertWorkspace(position: SessionPosition, root: string) {
+  private async assertWorkspace(position: SessionLocation, root: string) {
     if (root !== await workspaceRoot(position.cwd)) {
       throw new VersioningError("workspace_mismatch", "Snapshot session or workspace identity does not match.");
     }
   }
 
-  private async load(position: SessionPosition, stamps?: SnapshotFileStamp[]): Promise<Snapshot> {
+  private async load(position: BaselineOwner, stamps?: SnapshotFileStamp[]): Promise<Snapshot> {
     const snapshot = await this.readBaseline(position, stamps);
     await this.assertWorkspace(position, snapshot.workspaceRoot);
     return snapshot;
@@ -915,13 +1285,19 @@ export class SessionFiles {
     }
   }
 
-  private checkpointRecords(position: SessionPosition, baseline: Snapshot): Checkpoint[] {
+  private checkpointRecords(position: SessionPosition, baseline: Pick<Snapshot, "inheritedCheckpoints">, selected?: ReadonlySet<string>): Checkpoint[] {
     const inherited = new Map((baseline.inheritedCheckpoints ?? []).map(record => [record.id, record]));
     const records = position.entries.filter((entry): entry is CustomEntry =>
       entry.type === "custom" && entry.customType === checkpointEntryType)
-      .map(entry => this.checkpointAssociation(position, entry, inherited)!.record);
+      .filter(entry => {
+        if (!selected || selected.has(entry.id)) return true;
+        // The card may be on another branch even though its checkpoint node was copied.
+        const data = entry.data as CheckpointEntryData | undefined;
+        return !!data && selected.has(inherited.get(data.id)?.nodeId ?? data.nodeId);
+      }).map(entry => this.checkpointAssociation(position, entry, inherited)!.record);
     const merged = new Map(records.map(record => [record.id, record]));
     for (const record of baseline.inheritedCheckpoints ?? []) {
+      if (selected && !selected.has(record.nodeId)) continue;
       const existing = merged.get(record.id);
       if (!position.entries.some(entry => entry.id === record.nodeId) || existing &&
           (existing.nodeId !== record.nodeId || existing.capturedAt !== record.capturedAt)) {
@@ -967,11 +1343,8 @@ export class SessionFiles {
   }
 
   private baselineCovers(snapshot: Snapshot, branchIds: string[]) {
-    const anchor = snapshot.baseline.anchorId;
-    const anchorIndex = anchor === null ? -1 : branchIds.indexOf(anchor);
-    const priorEntries = new Set(snapshot.priorEntryIds);
-    return !(anchor !== null && anchorIndex === -1 ||
-      branchIds.slice(anchorIndex + 1).some(id => priorEntries.has(id)));
+    const coverage = coverageOf(snapshot);
+    return branchIds.reduce((covered, id) => coverageAt(coverage, covered, id), coverage.root);
   }
 
   private nearestCheckpoint<T extends Checkpoint>(checkpoints: readonly T[], branch: readonly string[]): T | undefined {
@@ -1071,13 +1444,13 @@ export class SessionFiles {
     if (checkpointId !== undefined && scope !== "turn") {
       throw new VersioningError("invalid_request", "checkpointId is only valid for turn comparisons.");
     }
-    const selected = requestedFiles === undefined ? undefined : new Set(requestedFiles.map(path => {
-      const relative = path.startsWith("@") ? path.slice(1) : path;
-      if (!validPath(relative)) {
-        throw new VersioningError("invalid_request", "File filters must be safe repository-relative paths.");
-      }
-      return relative;
-    }));
+    const filters = requestedFiles?.map(path => {
+      const fallback = path.startsWith("@") ? path.slice(1) : path;
+      // Reject impossible filters before touching disk. A safe literal may
+      // still win even when its @ shorthand is not a relative path.
+      if (!validPath(path)) requireRelativeFilter(fallback);
+      return { path, fallback };
+    });
     const snapshot = await this.load(position);
     const records = this.checkpointRecords(position, snapshot);
     const currentBranch = this.branchAt(position, position.leafId);
@@ -1099,12 +1472,14 @@ export class SessionFiles {
     const previous = scope === "turn" ? this.nearestCheckpoint(records, branch.slice(0, -1)) : undefined;
     const source = scope === "workspace" ? target : scope === "turn" && previous ? await saved(previous) : baselineAt(branch);
     const current = scope === "workspace" ? await capture(snapshot.workspaceRoot, snapshot.repositoryScope, Object.keys(source.files)) : target.files;
+    const paths = filters ? filters.map(({ path, fallback }) =>
+      Object.hasOwn(source.files, path) || Object.hasOwn(current, path) ? path : requireRelativeFilter(fallback)) :
+      [...Object.keys(source.files), ...Object.keys(current)];
     const files = [];
-    for (const path of [...new Set([...Object.keys(source.files), ...Object.keys(current)])].sort()) {
-      if (selected && !selected.has(path)) continue;
+    for (const path of [...new Set(paths)].sort()) {
       const before = source.files[path];
       const after = current[path];
-      if (JSON.stringify(before) === JSON.stringify(after)) continue;
+      if (sameFileState(before, after)) continue;
       files.push(compare(path, before, after));
     }
     return {

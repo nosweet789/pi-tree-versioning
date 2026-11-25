@@ -97,7 +97,7 @@ for (const mode of ["regular", "fullscreen"] as const) {
     input("\x0f");
 
     await app.session.prompt("/tree-versioning-restore off");
-    await app.command("zh-CN");
+    await app.runLanguageCommand("zh-CN");
     await writeFile(notes, "unsnapshotted edit\n");
     await select(firstReply);
     await waitFor(() => app.manager.getLeafId() === firstAssistant.id && screen().includes("Navigated to selected point"),
@@ -151,10 +151,10 @@ test("fullscreen can browse an overflowing round diff without losing the editor 
   resize(24, 13);
   assert.doesNotMatch(screen(), /\/tree-versioning-diff/, "Never suggest the session command by clipping its round argument");
   assert.match(screen(), /Widen for full diff/);
-  await app.command("zh-CN");
+  await app.runLanguageCommand("zh-CN");
   assert.match(screen(), /加宽窗口查看完整差异/);
   assert.doesNotMatch(screen(), /\/tree-versioning-diff/);
-  await app.command("en");
+  await app.runLanguageCommand("en");
   resize(27, 13);
   assert.match(screen(), /^\/tree-versioning-diff round\s*$/m, "Keep the whole command together when it just fits");
   resize(120, 36);
@@ -291,7 +291,7 @@ for (const { name, alter, alterLater, midRound, narrow } of damageCases) {
       await original.session.prompt("One more round.");
       laterCardId = original.manager.getLeafId();
       await original.session.prompt("/tree-versioning-restore off");
-      await original.command("zh-CN");
+      await original.runLanguageCommand("zh-CN");
       sessionFile = original.manager.getSessionFile()!;
     } finally { dispose(original.session); }
     const persisted = (await readFile(sessionFile, "utf8")).trimEnd().split("\n");
@@ -331,7 +331,7 @@ for (const { name, alter, alterLater, midRound, narrow } of damageCases) {
       resize(24, 13);
       assert.match(screen(), /差异不可用/);
       assert.doesNotMatch(screen(), /加宽窗口|\/tree-versioning-diff/);
-      await host.app.command("en");
+      await host.app.runLanguageCommand("en");
       assert.match(screen(), /Diff unavailable/);
       assert.doesNotMatch(screen(), /Widen for full diff|\/tree-versioning-diff/);
     }

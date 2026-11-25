@@ -22,7 +22,7 @@ for (const locale of ["en", "zh-CN"] as const) {
     await writeFile(join(workspace.cwd, "z.txt"), "saved last\n");
     const app = await load(workspace);
     try {
-      await app.command(locale);
+      await app.runLanguageCommand(locale);
       await useModel(app, () => responseStream({ content: [{ type: "text", text: "Done." }] }));
       await app.session.prompt("Record the restore target.");
       const target = ((await app.checkpoints()).details as any).checkpoints[0];
@@ -46,7 +46,7 @@ for (const locale of ["en", "zh-CN"] as const) {
     manager.appendThinkingLevelChange("off");
     const app = await load(workspace, manager);
     try {
-      await app.command(locale);
+      await app.runLanguageCommand(locale);
       await writeFile(join(workspace.cwd, "notes.txt"), "manual edit stays\n");
       await app.session.navigateTree(oldUser, { summarize: false });
       assert.equal(app.manager.getLeafId(), null);
@@ -57,12 +57,31 @@ for (const locale of ["en", "zh-CN"] as const) {
   });
 }
 
+test("an earlier tree hook adding a custom entry does not hide an uncovered destination", async () => {
+  const workspace = await fixture();
+  const manager = SessionManager.create(workspace.cwd, join(workspace.root, "sessions"));
+  const user = manager.appendMessage({ role: "user", content: "Before activation", timestamp: Date.now() });
+  manager.appendThinkingLevelChange("off");
+  const addon = join(workspace.root, "tree-state.ts");
+  await writeFile(addon, `export default pi => pi.on("session_tree", () => pi.appendEntry("tree-state", {}));`);
+  const app = await load(workspace, manager, { leadingExtensions: [addon] });
+  try {
+    const notes = join(workspace.cwd, "notes.txt");
+    await writeFile(notes, "manual edit stays\n");
+    await app.session.navigateTree(user, { summarize: false });
+    assert.equal(app.manager.getLeafEntry()?.parentId, null);
+    assert.equal(await readFile(notes, "utf8"), "manual edit stays\n");
+    assert.equal(app.notices.at(-1)?.type, "error");
+    assert.match(app.notices.at(-1)!.message, /No usable file history/);
+  } finally { dispose(app.session); }
+});
+
 for (const mode of ["print", "json"] as const) {
   test(`${mode} exposes missing-history restoration errors without injecting model messages`, async () => {
     const workspace = await fixture();
     const app = await load(workspace, undefined, { mode });
     try {
-      await app.command(mode === "json" ? "zh-CN" : "en");
+      await app.runLanguageCommand(mode === "json" ? "zh-CN" : "en");
       const storage = join(workspace.agentDir, "tree-versioning", app.manager.getSessionId());
       const previous = new Set(await readdir(storage));
       await useModel(app, () => responseStream({ content: [{ type: "text", text: "Done." }] }));

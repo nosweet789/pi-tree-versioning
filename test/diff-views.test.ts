@@ -49,7 +49,7 @@ test("round cards summarize net file changes before the file list in both displa
       assert.doesNotMatch(card, /No file changes|earlier\.txt|reverted\.txt|unsnapshotted\.txt|intermediate content/);
       assert.equal(/^@@ /m.test(card), expanded);
     }
-    await app.command("zh-CN");
+    await app.runLanguageCommand("zh-CN");
     assert.match(rendered(app, round), /覆盖仓库[^\n]+\n5 个文件有变化：修改 2 个、新增 2 个、删除 1 个。\nadded-a\.txt · 新增/);
   } finally { dispose(app.session); }
 });
@@ -124,7 +124,7 @@ test("the same historical card changes language in place and after reload or reo
     const renderer = app.session.extensionRunner.getEntryRenderer(entry.customType)!;
     const mounted = new CustomEntryComponent(entry, renderer);
     assert.match(mounted.render(120).map(stripVTControlCharacters).join("\n"), /Round diff[\s\S]*\n\s*1 file changed: 1 added\./);
-    await app.command("zh-CN");
+    await app.runLanguageCommand("zh-CN");
     assert.match(mounted.render(120).map(stripVTControlCharacters).join("\n"), /轮次差异[\s\S]*\n\s*1 个文件有变化：新增 1 个。/);
     assert.match(app.session.extensionRunner.getCommand("tree-versioning-diff")!.description!, /会话总差异/);
     await app.session.prompt("/tree-versioning-diff help");
@@ -143,7 +143,7 @@ test("the same historical card changes language in place and after reload or reo
     assert.match(rendered(reopened, cards(reopened)[0]), /^1 个文件有变化：新增 1 个。$/m);
     assert.deepEqual(reopened.manager.getEntries(), entries);
     assert.deepEqual((await reopened.diff({ scope: "turn" })).details, comparison);
-    await reopened.command("en");
+    await reopened.runLanguageCommand("en");
     assert.match(rendered(reopened, cards(reopened)[0]), /^1 file changed: 1 added\.$/m);
     assert.deepEqual(reopened.manager.getEntries(), entries);
   } finally { dispose(app.session, ...(reopened ? [reopened.session] : [])); }
@@ -167,7 +167,7 @@ test("an unchanged round and a baseline-only session explicitly display an empty
       ["en", /Session search depth: [^\n]+\nNo file changes\.$/],
       ["zh-CN", /会话搜索深度：[^\n]+\n没有文件变化。$/],
     ] as const) {
-      await app.command(locale);
+      await app.runLanguageCommand(locale);
       for (const expanded of [false, true]) {
         const text = rendered(app, card, expanded);
         assert.match(text, expected);
@@ -194,14 +194,14 @@ test("missing predecessor history produces a durable error card rather than an e
     view.inspect(() => { opened = true; });
     const entriesBeforeQuery = app.manager.getEntries();
     for (const [locale, expected] of [["en", /missing, unreadable, or corrupt/], ["zh-CN", /缺失、不可读或已损坏/]] as const) {
-      await app.command(locale);
+      await app.runLanguageCommand(locale);
       await app.session.prompt("/tree-versioning-diff");
       assert.match(app.notices.at(-1)!.message, expected);
       assert.equal(app.notices.at(-1)!.type, "error");
       assert.equal(opened, false);
       assert.deepEqual(app.manager.getEntries(), entriesBeforeQuery);
     }
-    await app.command("en");
+    await app.runLanguageCommand("en");
     await writeFile(join(workspace.cwd, "notes.txt"), "second saved state\n");
     await app.session.prompt("Record despite missing predecessor.");
     assert.equal(cards(app).length, 2);
@@ -213,7 +213,7 @@ test("missing predecessor history produces a durable error card rather than an e
     assert.equal(((await app.diff({ scope: "session" })).details as any).status, "ok");
     assert.notEqual(((await app.diff({ scope: "session" })).details as any).to.id, first.id);
     const entries = app.manager.getEntries();
-    await app.command("zh-CN");
+    await app.runLanguageCommand("zh-CN");
     assert.match(rendered(app, failed), /检查点已记录.*差异不可用/);
     await app.session.reload();
     assert.match(rendered(app, cards(app)[1]), /检查点已记录.*差异不可用/);
@@ -232,10 +232,10 @@ test("unreadable semantic card data renders a localized error instead of disappe
       const damaged: CustomEntry = { ...cards(app)[0], customType,
         data: { ...(cards(app)[0].data as object), diff: data } };
       assert.match(rendered(app, damaged), /Saved diff display data is unavailable/);
-      await app.command("zh-CN");
+      await app.runLanguageCommand("zh-CN");
       assert.match(rendered(app, damaged), /已保存的差异展示数据不可用/);
       assert.doesNotMatch(rendered(app, damaged), /没有文件变化|个文件有变化/);
-      await app.command("en");
+      await app.runLanguageCommand("en");
     }
   } finally { dispose(app.session); }
 });
@@ -317,7 +317,7 @@ test("Chinese text, long paths, resizing, and paged expansion retain the full di
   const app = await load(workspace, undefined, { mode: "tui", custom: view.custom });
   view.setTheme(app.session.extensionRunner.getUIContext().theme);
   try {
-    await app.command("zh-CN");
+    await app.runLanguageCommand("zh-CN");
     const path = "中文-long-path-".repeat(6) + "code.ts";
     const content = Array.from({ length: 2100 }, (_, index) => `const line${index} = '中文 English 👩‍💻 é';`).join("\n") + "\nEND-OF-DIFF-中文\n";
     await useModel(app, () => responseStream({ content: [{ type: "text", text: "Done." }] }));
@@ -377,7 +377,7 @@ for (const mode of ["rpc", "print", "json"] as const) {
     const workspace = await fixture();
     const app = await load(workspace, undefined, { mode });
     try {
-      await app.command("zh-CN");
+      await app.runLanguageCommand("zh-CN");
       const entries = app.manager.getEntries();
       await app.session.prompt("/tree-versioning-diff");
       const message = mode === "rpc" ? app.notices.at(-1)!.message : app.errors.at(-1)!;
@@ -523,6 +523,32 @@ test("inline fragments stay in their own fields and distinguish whole numbers fr
     const lines = cardComponent(app, cards(app)[0], true).render(120);
     assertPatchRow(lines, theme, "toolDiffRemoved", "-x=", ["1111"], ",y=", ["2"], ",n=", ["-30"], ",field1", ["2"], "3=", ["-2.5e-3"]);
     assertPatchRow(lines, theme, "toolDiffAdded", "+x=", ["2"], ",y=", ["1111"], ",n=", ["-60"], ",field1", ["5"], "3=", ["-4.5e-3"]);
+  } finally { dispose(app.session); }
+});
+
+test("expanded patches emphasize whole numbers with digit separators but keep identifier and one-sided edits local", async () => {
+  const workspace = await fixture();
+  const path = join(workspace.cwd, "notes.txt");
+  const replacements = [
+    ["1_000", "2_000"], ["-1_234.56_78e+2_3", "-1_234.56_78e+2_4"], ["+.12_34", "+.15_34"],
+    ["0b10_00", "0b11_00"], ["0o7_55", "0o6_55"], ["0xFf_A0", "0xFf_A1"],
+    ["10_000n", "20_000n"], ["-0xFF_01n", "-0xFF_02n"],
+  ];
+  const values = (side: 0 | 1) => replacements.map((pair, i) => `value=${pair[side]}\ncontext ${i}\n`).join("");
+  await writeFile(path, values(0) + "tag=build1_000,bad=1__000,grow=1000,shrink=2_000\n");
+  const app = await load(workspace);
+  const theme = app.session.extensionRunner.getUIContext().theme;
+  try {
+    await useModel(app, () => responseStream({ content: [{ type: "text", text: "Done." }] }));
+    await writeFile(path, values(1) + "tag=build2_000,bad=2__000,grow=1_000,shrink=2000\n");
+    await app.session.prompt("Edit numeric literals, an identifier, and individual separators.");
+    const lines = cardComponent(app, cards(app)[0], true).render(120);
+    for (const [before, after] of replacements) {
+      assertPatchRow(lines, theme, "toolDiffRemoved", "-value=", [before]);
+      assertPatchRow(lines, theme, "toolDiffAdded", "+value=", [after]);
+    }
+    assertPatchRow(lines, theme, "toolDiffRemoved", "-tag=build", ["1"], "_000,bad=", ["1"], "__000,grow=1000,shrink=2", ["_"], "000");
+    assertPatchRow(lines, theme, "toolDiffAdded", "+tag=build", ["2"], "_000,bad=", ["2"], "__000,grow=1", ["_"], "000,shrink=2000");
   } finally { dispose(app.session); }
 });
 
@@ -684,7 +710,7 @@ test("cards and the session viewer emphasize paths and statistics using the acti
     for (const palette of ["dark", "light"]) {
       initTheme(palette, false);
       for (const locale of ["en", "zh-CN"]) {
-        await app.command(locale);
+        await app.runLanguageCommand(locale);
         checkSummary(cardComponent(app, cards(app)[0]).render(120), locale === "en" ? "Round diff" : "轮次差异");
         view.inspect(component => checkSummary(component.render(120), locale === "en" ? "Saved session diff" : "已保存的会话总差异"));
         await app.session.prompt("/tree-versioning-diff");
@@ -699,7 +725,7 @@ test("a recorded round displays persistent endpoints, file statistics, binary su
   await writeFile(join(workspace.cwd, "removed.txt"), "remove me\n");
   const app = await load(workspace);
   try {
-    await app.command("en");
+    await app.runLanguageCommand("en");
     await useModel(app, () => responseStream({ content: [{ type: "text", text: "Done." }] }));
     await writeFile(join(workspace.cwd, "notes.txt"), "saved text\n");
     await writeFile(join(workspace.cwd, "new.txt"), "new text\n");

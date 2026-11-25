@@ -28,8 +28,17 @@ interface Anchor {
 }
 
 const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+const digitRun = (digit: string) => `${digit}+(?:_${digit}+)*`;
+const decimalDigits = digitRun(String.raw`\p{Nd}`);
+const decimal = String.raw`(?:${decimalDigits}(?:\.(?:${decimalDigits})?)?|\.${decimalDigits})(?:[eE][+-]?${decimalDigits})?`;
+const prefixedInteger = `0[xX]${digitRun("[0-9a-fA-F]")}|0[bB]${digitRun("[01]")}|0[oO]${digitRun("[0-7]")}`;
+const numericLiteral = `(?:${prefixedInteger})n?|(?:0|[1-9](?:_?[0-9])*)n|${decimal}`;
 // Match fields and standalone signed numeric literals, not digits inside identifiers.
-const inlineToken = /(?<field>[\p{ID_Start}$][\p{ID_Continue}$]*(?=[ \t]*(?:=(?!=)|:)))|(?<number>(?<![\p{ID_Continue}$.])[+-]?(?:0[xX][\da-fA-F]+|0[bB][01]+|0[oO][0-7]+|(?:\p{Nd}+(?:\.\p{Nd}*)?|\.\p{Nd}+)(?:[eE][+-]?\p{Nd}+)?)(?![\p{ID_Continue}$]))|[\p{ID_Continue}$]+/uy;
+const inlineToken = new RegExp([
+  String.raw`(?<field>[\p{ID_Start}$][\p{ID_Continue}$]*(?=[ \t]*(?:=(?!=)|:)))`,
+  String.raw`(?<number>(?<![\p{ID_Continue}$.])[+-]?(?:${numericLiteral})(?![\p{ID_Continue}$]))`,
+  String.raw`[\p{ID_Continue}$]+`,
+].join("|"), "uy");
 const inlineCodeUnitLimit = 8192;
 const inlineEditLimit = 2048;
 const pairWorkMs = 12;

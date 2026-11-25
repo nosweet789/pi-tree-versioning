@@ -1,10 +1,8 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
+import { runHeadlessCommand } from "./headless-cli.ts";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { assistant, responseStream, useModel } from "./agent-fixture.ts";
 import { interceptGit } from "./git-gate.ts";
@@ -37,7 +35,7 @@ test("the diff command outside Git shows a localized informational notice instea
       ["en", "The current directory is outside a Git working tree; file diffs are unavailable."],
       ["zh-CN", "当前目录不在 Git 工作区内，无法查看文件差异。"],
     ]) {
-      await app.command(locale);
+      await app.runLanguageCommand(locale);
       const before = app.notices.length;
       await app.session.prompt("/tree-versioning-diff");
       assert.deepEqual(app.notices.slice(before), [{ message, type: "info" }]);
@@ -48,20 +46,8 @@ test("the diff command outside Git shows a localized informational notice instea
 
 test("headless diff commands show a localized notice without writing it to the output stream", async () => {
   const workspace = await fixture({ repository: false });
-  const cli = fileURLToPath(new URL("./cli.js", import.meta.resolve("@earendil-works/pi-coding-agent")));
-  const entry = process.env.TREE_VERSIONING_TEST_PACKAGE ?? resolve("src/index.ts");
-  const { PATH, HOME, TMPDIR, XDG_CACHE_HOME, XDG_CONFIG_HOME, GIT_CONFIG_GLOBAL, GIT_CONFIG_NOSYSTEM } = process.env;
   for (const mode of ["print", "json"] as const) {
-    const run = promisify(execFile)(process.execPath, [
-      cli, "--offline", "-ne", "-e", entry, "--no-mcp", "--no-approve",
-      ...(mode === "print" ? ["-p"] : ["--mode", "json"]), "/tree-versioning-diff",
-    ], {
-      cwd: workspace.cwd, timeout: 10_000,
-      env: { PATH, HOME, TMPDIR, XDG_CACHE_HOME, XDG_CONFIG_HOME, GIT_CONFIG_GLOBAL, GIT_CONFIG_NOSYSTEM,
-        PI_CODING_AGENT_DIR: workspace.agentDir, PI_TELEMETRY: "0", LC_ALL: "zh_CN.UTF-8" },
-    });
-    run.child.stdin!.end();
-    const { stdout, stderr } = await run;
+    const { stdout, stderr } = await runHeadlessCommand(workspace, mode, "/tree-versioning-diff", "zh_CN.UTF-8");
     // Pi can also report startup diagnostics on stderr when no model is configured.
     const notice = "当前目录不在 Git 工作区内，无法查看文件差异。";
     assert.deepEqual(stderr.split(/\r?\n/).filter(line => line.includes(notice)), [notice]);

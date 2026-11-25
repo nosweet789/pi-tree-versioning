@@ -140,7 +140,8 @@ async function verifyInstalledRuntime(installed: string) {
   const result = await run(process.execPath, ["--import", "./test/isolate.mjs", "--import", "tsx", "--test", "--test-concurrency=1",
     "test/checkpoints.test.ts", "test/restore.test.ts", "test/diff-views.test.ts", "test/inheritance-views.test.ts",
     "test/restore-preference.test.ts", "test/restore-toggle.test.ts", "test/restore-concurrency.test.ts",
-    "test/status.test.ts", "test/model-context.test.ts", "test/restart.test.ts",
+    "test/status.test.ts", "test/model-context.test.ts", "test/restart.test.ts", "test/language.test.ts",
+    "test/query.test.ts", "test/byte-paths.test.ts", "test/fork-startup.test.ts", "test/inheritance-failures.test.ts", "test/restore-failures.test.ts",
     "test/nested-repositories.test.ts", "test/nested-discovery.test.ts", "test/nested-inheritance.test.ts", "test/nested-safety.test.ts", "test/nested-review.test.ts"],
   sourceRoot, { ...environment, TREE_VERSIONING_TEST_PACKAGE: installed });
   return "Installed artifact: checkpoints, queries, restoration switch, status tool, persistence, diff UI, inherited bilingual cards, nested repository coverage\n" +

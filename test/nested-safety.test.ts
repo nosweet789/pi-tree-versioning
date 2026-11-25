@@ -1,13 +1,12 @@
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import { mkdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
-import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
 import { dispose, fixture, git, load } from "./harness.ts";
 import { nestedRepository, setDepth } from "./nested-fixture.ts";
 import { responseStream, useModel } from "./agent-fixture.ts";
-import { capturePathsArtifact, checkpointArtifact, sharedFileStateArtifact, snapshotDirectory, snapshotEnvelope } from "./fault-fixture.ts";
+import { capturePathsArtifact, checkpointArtifact, sharedFileStateArtifact, snapshotDirectory, snapshotEnvelope, syncBuiltinMock } from "./fault-fixture.ts";
 
 for (const damage of ["missing", "replaced", "symlink", "submodule", "unreadable"] as const) {
   test(`an enrolled repository becoming ${damage} cannot publish incomplete history or partially start restoration`, async t => {
@@ -24,8 +23,8 @@ for (const damage of ["missing", "replaced", "symlink", "submodule", "unreadable
         }
         return lstat(...args);
       });
-      syncBuiltinESMExports();
-      t.after(() => { mocked.mock.restore(); syncBuiltinESMExports(); assert.equal(injected, true); });
+      syncBuiltinMock(t, mocked);
+      t.after(() => assert.equal(injected, true));
     }
     await setDepth(workspace, 1);
     const app = await load(workspace);
@@ -123,8 +122,7 @@ test("an unreadable ignored search directory fails baseline creation instead of 
     }
     return opendir(...args);
   });
-  syncBuiltinESMExports();
-  t.after(() => { mocked.mock.restore(); syncBuiltinESMExports(); });
+  syncBuiltinMock(t, mocked);
   const app = await load(workspace);
   try {
     assert.equal(injected, true);

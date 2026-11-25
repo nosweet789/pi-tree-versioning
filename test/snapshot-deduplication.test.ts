@@ -45,7 +45,7 @@ test("unchanged rounds save file data once apart from the baseline and remain di
   try {
     const storage = sessionStorage(workspace, app);
     const baselineSize = await storedBytes(storage);
-    await app.command("zh-CN");
+    await app.runLanguageCommand("zh-CN");
     await useQuietModel(app);
     await app.session.prompt("Record the first unchanged round.");
     const firstSize = await storedBytes(storage);
@@ -96,7 +96,7 @@ test("a non-adjacent equal file state is reused without changing the round's com
   const notes = join(workspace.cwd, "notes.txt");
   const asset = randomBytes(256 * 1024);
   try {
-    await app.command("en");
+    await app.runLanguageCommand("en");
     await useQuietModel(app);
     await writeFile(join(workspace.cwd, "asset.bin"), asset);
     await app.session.prompt("First file state.");

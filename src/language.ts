@@ -15,16 +15,29 @@ function systemLanguage(): "en" | "zh-CN" {
   return "en";
 }
 
+type MessageParameters = Record<string, string | number>;
+
+function format(resources: typeof en, key: MessageKey, parameters: MessageParameters) {
+  return resources[key].replace(/\{(\w+)\}/g, (_match, name: string) => {
+    if (!(name in parameters)) throw new Error(`Missing message parameter: ${key}.${name}`);
+    return String(parameters[name]);
+  });
+}
+
+/** Keep an English diagnostic for tools and a semantic reason for the UI. */
+export class LocalizedError extends Error {
+  constructor(readonly reason: MessageKey, readonly parameters: MessageParameters = {}) {
+    super(format(en, reason, parameters));
+  }
+}
+
 export class Language {
   constructor(private readonly preference: () => LanguagePreference) {}
 
-  message(key: MessageKey, parameters: Record<string, string | number> = {}): string {
+  message(key: MessageKey, parameters: MessageParameters = {}): string {
     const preference = this.preference();
     const locale = preference === "auto" ? systemLanguage() : preference;
     const resources = locale === "zh-CN" ? zhCN : en;
-    return resources[key].replace(/\{(\w+)\}/g, (_match, name: string) => {
-      if (!(name in parameters)) throw new Error(`Missing message parameter: ${key}.${name}`);
-      return String(parameters[name]);
-    });
+    return format(resources, key, parameters);
   }
 }

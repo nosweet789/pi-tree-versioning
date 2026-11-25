@@ -21,7 +21,7 @@ test("automatic cards remain outside actual model requests across language chang
       entry.type === "custom" && !!app.session.extensionRunner.getEntryRenderer(entry.customType));
     assert.equal(visibleCards().length, 1);
     assert.match(JSON.stringify(visibleCards()), /AUTOMATIC-CARD-ONLY-CONTENT/);
-    await app.command("zh-CN");
+    await app.runLanguageCommand("zh-CN");
     await app.session.prompt("/tree-versioning-diff help");
     await app.session.reload();
     await useModel(app, respond);

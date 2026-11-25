@@ -43,6 +43,31 @@ for (const failure of ["cancel", "invalid-entry", "missing-source"] as const) {
   });
 }
 
+test("a clone keeps current files when its source storage is temporarily unavailable before the copy", async () => {
+  const workspace = await fixture();
+  let cancel = true, recover = async () => {};
+  const host = await loadRuntime(workspace, undefined, { extensionFactories: [pi => {
+    pi.on("session_before_fork", async () => { if (cancel) return { cancel: true }; await recover(); });
+  }] });
+  try {
+    const app = host.app;
+    await useModel(app, () => responseStream({ content: [{ type: "text", text: "Done." }] }));
+    await app.session.prompt("Record a shared checkpoint.");
+    const landing = app.manager.getLeafId()!;
+    const selected = app.manager.appendMessage({ role: "user", content: "Fork here", timestamp: Date.now() });
+    assert.ok((await host.runtime.fork(selected)).cancelled);
+    cancel = false;
+    const storage = join(workspace.agentDir, "tree-versioning", app.manager.getSessionId());
+    await rename(storage, storage + "-offline");
+    recover = () => rename(storage + "-offline", storage);
+    const notes = join(workspace.cwd, "notes.txt");
+    await writeFile(notes, "do not restore this clone\n");
+    await host.runtime.fork(landing, { position: "at" });
+    assert.equal((await host.app.checkpoints()).isError, false);
+    assert.equal(await readFile(notes, "utf8"), "do not restore this clone\n");
+  } finally { await host.runtime.dispose(); }
+});
+
 for (const locale of ["en", "zh-CN"] as const) for (const mode of ["rpc", "print", "json"] as const) {
   test(`${locale} ${mode} reports a partially restored successful fork without undoing its native session`, async t => {
     const workspace = await fixture();
@@ -50,7 +75,7 @@ for (const locale of ["en", "zh-CN"] as const) for (const mode of ["rpc", "print
     await writeFile(join(workspace.cwd, "z.txt"), "saved last\n");
     const host = await loadRuntime(workspace, undefined, { mode }, { expectedStartupErrors: mode === "rpc" ? 0 : 1 });
     try {
-      await host.app.command(locale);
+      await host.app.runLanguageCommand(locale);
       await useModel(host.app, () => responseStream({ content: [{ type: "text", text: "Done." }] }));
       await host.app.session.prompt("Save the restore target.");
       const sourceId = host.app.manager.getSessionId();
@@ -104,7 +129,7 @@ for (const fault of ["missing", "corrupt"] as const) for (const operation of ["f
     const host = await loadRuntime(workspace);
     try {
       const locale = fault === "missing" ? "en" : "zh-CN";
-      await host.app.command(locale);
+      await host.app.runLanguageCommand(locale);
       await useModel(host.app, () => responseStream({ content: [{ type: "text", text: "Done." }] }));
       await host.app.session.prompt("Save a checkpoint.");
       const checkpoint = ((await host.app.checkpoints()).details as any).checkpoints[0];

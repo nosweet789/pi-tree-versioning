@@ -89,7 +89,7 @@ for (const ignored of [true, false]) {
       const entry = app.manager.getEntries().find(entry => entry.type === "custom" && entry.customType === "tree-versioning.checkpoint") as CustomEntry;
       const mounted = new CustomEntryComponent(entry, app.session.extensionRunner.getEntryRenderer(entry.customType)!);
       assert.match(mounted.render(160).map(stripVTControlCharacters).join("\n"), /Covered repositories.*nested/);
-      await app.command("zh-CN");
+      await app.runLanguageCommand("zh-CN");
       assert.match(mounted.render(160).map(stripVTControlCharacters).join("\n"), /覆盖仓库.*nested/);
       await app.session.reload();
       assert.deepEqual(((await app.diff({ scope: "session" })).details as any).files, before.files);

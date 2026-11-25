@@ -25,7 +25,7 @@ export function responseStream(response: Response) {
   return stream;
 }
 
-export async function useModel(app: TestApp, respond: TestApp["session"]["agent"]["streamFunction"]) {
+export async function useModel(app: Pick<TestApp, "session" | "modelRuntime">, respond: TestApp["session"]["agent"]["streamFunction"]) {
   app.modelRuntime.registerProvider("integration-test", {
     api: "openai-completions", apiKey: "test-only", baseUrl: "https://unused.invalid",
     models: [{

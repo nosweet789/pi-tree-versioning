@@ -32,7 +32,7 @@ test("the status tool reports the effective switch without scanning Git or mutat
     assert.equal(app.manager.getLeafId(), leaf);
     assert.equal(await readFile(preferencesPath, "utf8"), preferences);
     assert.equal(await readFile(join(workspace.cwd, "notes.txt"), "utf8"), "manual edit\n");
-    await app.command("zh-CN");
+    await app.runLanguageCommand("zh-CN");
     assert.deepEqual((await app.query("tree_versioning_status")).structuredContent, { restoreEnabled: false });
     await app.session.prompt("/tree-versioning-restore on");
     assert.deepEqual((await app.query("tree_versioning_status")).structuredContent, { restoreEnabled: true });

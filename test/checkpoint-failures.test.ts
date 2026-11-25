@@ -38,7 +38,7 @@ test("unchanged rounds have checkpoints but incomplete collection never publishe
     assert.deepEqual(((await app.diff({ scope: "turn" })).details as any).files, []);
     await rm(path);
     execFileSync("mkfifo", [path]);
-    await app.command("zh-CN");
+    await app.runLanguageCommand("zh-CN");
     await app.session.prompt("Collection will fail.");
     assert.match(app.notices.at(-1)!.message, /本轮未记录/);
     assert.equal(app.manager.getEntries().filter(entry => entry.type === "custom" &&
@@ -66,7 +66,7 @@ for (const mode of ["print", "json"] as const) {
       await useModel(app, () => responseStream({ content: [{ type: "text", text: "Done." }] }));
       await rm(join(testWorkspace.cwd, "notes.txt"));
       execFileSync("mkfifo", [join(testWorkspace.cwd, "notes.txt")]);
-      if (mode === "json") await app.command("zh-CN");
+      if (mode === "json") await app.runLanguageCommand("zh-CN");
       await app.session.prompt("A round with an unreadable file.");
       assert.equal(app.errors.length, 1);
       assert.match(app.errors[0], mode === "print" ? /This round was not recorded/ : /本轮未记录/);

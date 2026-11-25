@@ -2,11 +2,18 @@ import assert from "node:assert/strict";
 import type { AutocompleteProvider } from "@earendil-works/pi-tui";
 import { execFileSync } from "node:child_process";
 import { mkdtemp, mkdir, realpath, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager,
   type AgentSession, type ExtensionFactory, type ExtensionUIContext, type SessionStartEvent,
 } from "@earendil-works/pi-coding-agent";
+
+export function gate() {
+  let open!: () => void;
+  const promise = new Promise<void>(resolve => { open = resolve; });
+  return { promise, open };
+}
 
 export function git(cwd: string, ...args: string[]): string {
   return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" });
@@ -32,6 +39,7 @@ export async function fixture({ repository = true } = {}) {
 export type Fixture = Awaited<ReturnType<typeof fixture>>;
 
 interface LoadOptions {
+  beforeBind?: (session: AgentSession) => void;
   autocomplete?: AutocompleteProvider;
   extensionFactories?: ExtensionFactory[];
   leadingExtensions?: string[];
@@ -51,7 +59,7 @@ export async function load(testWorkspace: Fixture, manager = SessionManager.crea
   });
   const resourceLoader = new DefaultResourceLoader({
     cwd: testWorkspace.cwd, agentDir: testWorkspace.agentDir, settingsManager,
-    additionalExtensionPaths: [...(options.leadingExtensions ?? []), process.env.TREE_VERSIONING_TEST_PACKAGE ?? resolve("src/index.ts")], extensionFactories,
+    additionalExtensionPaths: [...(options.leadingExtensions ?? []), process.env.TREE_VERSIONING_TEST_PACKAGE ?? fileURLToPath(new URL("../src/index.ts", import.meta.url))], extensionFactories,
     noExtensions: true, noSkills: true, noThemes: true, noPromptTemplates: true, noContextFiles: true,
   });
   await resourceLoader.reload();
@@ -83,6 +91,7 @@ export async function load(testWorkspace: Fixture, manager = SessionManager.crea
   } satisfies ExtensionUIContext;
   const startupLeaf = manager.getLeafId();
   const mode = options.mode ?? (autocomplete ? "tui" : "rpc");
+  options.beforeBind?.(session);
   await session.bindExtensions({ uiContext: mode === "print" || mode === "json" ? undefined : ui, mode, onError: error => errors.push(error.error) });
   assert.equal(errors.length, options.expectedStartupErrors ?? 0, errors.join("\n"));
   return {
@@ -97,7 +106,7 @@ export async function load(testWorkspace: Fixture, manager = SessionManager.crea
       const result = await tool.execute("test-query", args, undefined, undefined, context);
       return { ...result, isError: result.isError ?? false };
     },
-    async command(args: string) { await session.prompt("/tree-versioning-language " + args); },
+    async runLanguageCommand(args: string) { await session.prompt("/tree-versioning-language " + args); },
   };
 }
 

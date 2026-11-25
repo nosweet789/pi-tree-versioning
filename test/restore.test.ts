@@ -1,15 +1,38 @@
 import assert from "node:assert/strict";
-import { readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { dispose, fixture, git, load } from "./harness.ts";
 import { responseStream, useModel } from "./agent-fixture.ts";
 
+test("restoring content preserves live access bits and does not expose recreated files", async () => {
+  const workspace = await fixture();
+  const notes = join(workspace.cwd, "notes.txt");
+  const script = join(workspace.cwd, "script");
+  const missing = join(workspace.cwd, "private.txt");
+  await writeFile(script, "saved executable\n", { mode: 0o700 });
+  await writeFile(missing, "saved private file\n", { mode: 0o600 });
+  const app = await load(workspace, undefined, { confirm: async () => true });
+  const previousMask = process.umask(0o022);
+  try {
+    await writeFile(notes, "later edit\n");
+    await chmod(notes, 0o600);
+    await chmod(script, 0o660);
+    await rm(missing);
+    await app.session.prompt("/tree-versioning-restore here");
+    assert.equal(app.notices.at(-1)?.type, "info");
+    assert.equal(await readFile(notes, "utf8"), "committed\n");
+    assert.equal((await stat(notes)).mode & 0o777, 0o600);
+    assert.equal((await stat(script)).mode & 0o777, 0o770);
+    assert.equal((await stat(missing)).mode & 0o777, 0o600);
+  } finally { process.umask(previousMask); dispose(app.session); }
+});
+
 test("native navigation restores the checkpoint itself with replacement, creation, and deletion", async () => {
   const workspace = await fixture();
   const app = await load(workspace);
   try {
-    await app.command("en");
+    await app.runLanguageCommand("en");
     await useModel(app, () => responseStream({ content: [{ type: "text", text: "Done." }] }));
     await writeFile(join(workspace.cwd, "notes.txt"), "saved edit\n");
     await writeFile(join(workspace.cwd, "saved.txt"), "saved new file\n");

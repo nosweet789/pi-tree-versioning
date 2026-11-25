@@ -3,14 +3,8 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { Type } from "typebox";
-import { dispose, fixture, load } from "./harness.ts";
+import { dispose, fixture, gate, load } from "./harness.ts";
 import { responseStream, useModel } from "./agent-fixture.ts";
-
-function gate() {
-  let open!: () => void;
-  const promise = new Promise<void>(resolve => { open = resolve; });
-  return { promise, open };
-}
 
 test("parallel tools, steering, and queued follow-ups belong to one completed processing round", { timeout: 10000 }, async () => {
   const testWorkspace = await fixture();

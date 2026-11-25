@@ -1,30 +1,33 @@
-import { getAgentDir, truncateHead, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, truncateHead, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, type RegisteredCommand } from "@earendil-works/pi-coding-agent";
 import { join } from "node:path";
 import { checkpointsOutput, checkpointsParameters, diffOutput, diffParameters, statusOutput, statusParameters } from "./tool-contract.ts";
 export type { CheckpointsInput, DiffInput, StatusInput } from "./tool-contract.ts";
-import { checkpointEntryType, SessionFiles, type CheckpointEntryData, type RestoreTarget, type SessionPosition } from "./session-files.ts";
+import { checkpointEntryType, SessionFiles, type CheckpointEntryData, type RestorePermit, type RestoreTarget, type SessionPosition } from "./session-files.ts";
+import { isRestoreDestinationCurrent, metadataChildren, NativeNavigation } from "./native-navigation.ts";
 import { confirmFileRestore } from "./restore-confirmation.ts";
 import { VersioningError } from "./errors.ts";
-import { isLanguagePreference, Language } from "./language.ts";
+import { isLanguagePreference, Language, LocalizedError, type MessageKey } from "./language.ts";
 import { Preferences } from "./preferences.ts";
+import { directoryFromHost } from "./paths.ts";
 import { exportOutput } from "./tool-output.ts";
 import { diffCommandName, diffView, roundDiffArgument, setRoundDiffPreview, showDiff, terminalText } from "./diff-view.ts";
 import { findWorkspaceRoot, isSearchDepth, workspaceRoot, type repositoryCoverage } from "./repositories.ts";
 
-function position(ctx: ExtensionContext): SessionPosition {
-  return {
-    sessionId: ctx.sessionManager.getSessionId(), cwd: ctx.cwd,
-    sessionFile: ctx.sessionManager.getSessionFile(),
-    leafId: ctx.sessionManager.getLeafId(),
-    entries: ctx.sessionManager.getEntries(),
-  };
-}
+type VersioningCommand = Pick<RegisteredCommand, "name" | "handler" | "getArgumentCompletions"> & { descriptionKey: MessageKey };
 
 function notify(ctx: ExtensionContext, message: string, type: "info" | "error") {
   if (ctx.hasUI) ctx.ui.notify(message, type);
 }
 
-// Unlike informational notifications, failures must also reach the non-UI host error channel.
+// Explicit command replies go to stderr without mixing into model text or JSON events.
+async function commandInfo(ctx: ExtensionCommandContext, message: string) {
+  if (ctx.hasUI) ctx.ui.notify(message, "info");
+  else await new Promise<void>((resolve, reject) => {
+    process.stderr.write(message + "\n", error => error ? reject(error) : resolve());
+  });
+}
+
+// Failures must also reach the non-UI host error channel.
 function reportError(ctx: ExtensionContext, message: string) {
   if (!ctx.hasUI) throw new Error(message);
   ctx.ui.notify(message, "error");
@@ -33,33 +36,85 @@ function reportError(ctx: ExtensionContext, message: string) {
 export default async function treeVersioning(pi: ExtensionAPI) {
   const storage = join(getAgentDir(), "tree-versioning");
   const files = new SessionFiles(storage);
+  let directory: string | undefined;
+  const sessionDirectory = (ctx: ExtensionContext) => directory ??= directoryFromHost(ctx.cwd);
+  function position(ctx: ExtensionContext): SessionPosition {
+    return {
+      sessionId: ctx.sessionManager.getSessionId(), cwd: sessionDirectory(ctx),
+      sessionFile: ctx.sessionManager.getSessionFile(),
+      leafId: ctx.sessionManager.getLeafId(),
+      entries: ctx.sessionManager.getEntries(),
+    };
+  }
   let skippedSessionId: string | undefined;
   const isFileVersioningSkipped = (ctx: ExtensionContext) => ctx.sessionManager.getSessionId() === skippedSessionId;
   let activeWorkspace: { root: string; coverage: ReturnType<typeof repositoryCoverage> } | undefined;
-  let restoreGeneration = 0;
+  let policy: RestorePermit = { allowed: true }, writePermit: RestorePermit = { allowed: true };
+  const navigation = new NativeNavigation();
   let hereGeneration = 0;
+  let pendingLanding: SessionPosition | undefined;
   let active = true;
-  pi.on("session_before_fork", async (event, ctx) => {
-    try { await files.prepareFork(position(ctx), event.entryId, event.position); }
+  const supersedeWrites = () => {
+    writePermit.allowed = false;
+    pendingLanding = undefined;
+    return writePermit = { allowed: true };
+  };
+  const supersedeWritesIfMoved = (ctx: ExtensionContext) => {
+    if (navigation.observe(ctx.sessionManager)) supersedeWrites();
+  };
+  // An old post-navigation notification can supersede a pending write, but
+  // cannot change the policy under which a separate fork was requested.
+  const revokeRequests = () => {
+    policy.allowed = false;
+    policy = { allowed: true };
+    return supersedeWrites();
+  };
+  const releaseLanding = (landing: SessionPosition | undefined) => {
+    if (pendingLanding === landing) pendingLanding = undefined;
+  };
+  pi.on("session_before_fork", (event, ctx) => {
+    if (!active) return;
+    try { files.prepareFork(position(ctx), event.entryId, event.position, restorationEnabled() ? policy : undefined); }
     catch { reportError(ctx, language.message("inheritanceFailed")); }
   });
   pi.on("session_shutdown", async (event, ctx) => {
+    if (!active) return;
+    const permit = restorationEnabled() ? policy : { allowed: false };
     active = false;
-    restoreGeneration++;
+    pendingLanding = undefined;
     await preferences.waitForSaves();
-    try { await files.shutdown(position(ctx), event); }
-    catch { reportError(ctx, language.message("inheritanceFailed")); }
+    let persistence;
+    try { persistence = await files.shutdown(position(ctx), event, permit); }
+    catch { reportError(ctx, language.message("inheritanceFailed")); return; }
+    if (persistence === "memory-only") reportError(ctx, language.message("volatileForkReceipt"));
   });
-  pi.on("before_agent_start", () => { restoreGeneration++; });
-  // Invalidate manual consent before Pi can move, even if earlier extensions
-  // delay the post-navigation event until after the leaf returns to this spot.
-  pi.on("session_before_tree", () => { hereGeneration++; });
+  pi.on("before_agent_start", () => { if (active) revokeRequests(); });
+  pi.on("session_before_tree", (event, ctx) => {
+    if (!active) return;
+    if (navigation.prepare(event, ctx.sessionManager, restorationEnabled() ? policy : undefined)) supersedeWrites();
+    hereGeneration++; // A new navigation attempt invalidates interactive consent.
+    // The attempt itself may be cancelled or remain at the same landing. A
+    // departure already visible here is real, even if its tree event is delayed.
+    if (pendingLanding && !isRestoreDestinationCurrent(pendingLanding, "native", ctx.sessionManager)) {
+      supersedeWrites();
+    }
+  });
   const preferences = new Preferences(join(storage, "preferences.json"));
   const language = new Language(() => preferences.language);
+  const errorReason = (error: unknown) => error instanceof LocalizedError ? language.message(error.reason, error.parameters) :
+    error instanceof VersioningError ? language.message(error.code) : String(error);
+  const preferenceFailure = (error: unknown) => {
+    const reason = errorReason(error);
+    return error instanceof LocalizedError && error.reason === "preferenceLockCleanupFailed" ? reason :
+      language.message("preferences_failed", { reason });
+  };
   let preferenceError: unknown;
   try { await preferences.load(); } catch (error) { preferenceError = error; }
   let pendingRestoreChanges = 0;
   const restorationEnabled = () => preferences.restoreEnabled && pendingRestoreChanges === 0;
+  // A command or round run by an earlier child startup hook cannot upgrade
+  // the native fork that brought us here into a new restore request.
+  const startupAuthorization = restorationEnabled() ? writePermit : undefined;
   let previewGeneration = 0;
   const isCurrentLeaf = (ctx: ExtensionContext, leafId: string | null) =>
     active && ctx.sessionManager.getLeafId() === leafId;
@@ -71,8 +126,8 @@ export default async function treeVersioning(pi: ExtensionAPI) {
   };
 
   const diffCommandUsage = { command: `/${diffCommandName}`, round: roundDiffArgument };
-  const registerDiffCommand = () => pi.registerCommand(diffCommandName, {
-    description: language.message("diffCommand"),
+  const commands: VersioningCommand[] = [{
+    name: diffCommandName, descriptionKey: "diffCommand",
     handler: async (args, ctx) => {
       const argument = args.trim();
       const round = argument === roundDiffArgument;
@@ -82,17 +137,12 @@ export default async function treeVersioning(pi: ExtensionAPI) {
       }
       if (isFileVersioningSkipped(ctx)) {
         let root: string | undefined;
-        try { root = await findWorkspaceRoot(ctx.cwd); }
+        try { root = await findWorkspaceRoot(sessionDirectory(ctx)); }
         catch (error) {
-          reportError(ctx, language.message("query_failed") + " " + String(error));
+          reportError(ctx, language.message("query_failed") + " " + errorReason(error));
           return;
         }
-        const message = language.message(root === undefined ? "diffOutsideGit" : "diffSkippedAtStartup");
-        if (ctx.hasUI) ctx.ui.notify(message, "info");
-        // An informational notice is not model output or a JSON event.
-        else await new Promise<void>((resolve, reject) => {
-          process.stderr.write(message + "\n", error => error ? reject(error) : resolve());
-        });
+        await commandInfo(ctx, language.message(root === undefined ? "diffOutsideGit" : "diffSkippedAtStartup"));
         return;
       }
       if (ctx.mode !== "tui") {
@@ -113,45 +163,42 @@ export default async function treeVersioning(pi: ExtensionAPI) {
         try { await showDiff(comparison, language, ctx); }
         finally { await refreshRoundPreview(ctx, selected.leafId); }
       } catch (error) {
-        const reason = error instanceof VersioningError ? language.message(error.code) : language.message("query_failed") + " " + String(error);
+        const reason = error instanceof VersioningError ? errorReason(error) : language.message("query_failed") + " " + errorReason(error);
         notify(ctx, reason, "error");
       }
     },
-  });
-  registerDiffCommand();
-  const registerRestoreCommand = () => pi.registerCommand("tree-versioning-restore", {
-    description: language.message("restoreCommand"),
+  }, {
+    name: "tree-versioning-restore", descriptionKey: "restoreCommand",
     getArgumentCompletions: prefix => ["on", "off", "here"].filter(value => value.startsWith(prefix))
       .map(value => value === "here" ? { value, label: value, description: language.message("restoreHereCompletion") } : { value, label: value }),
     handler: async (args, ctx) => {
       const choice = args.trim();
       if (choice === "here") {
-        await restore(position(ctx), ctx, "here");
+        if (active) supersedeWritesIfMoved(ctx);
+        await restore(position(ctx), ctx, "here", writePermit);
         return;
       }
       if (choice !== "on" && choice !== "off") {
-        notify(ctx, language.message("restoreHelp", { state: language.message(restorationEnabled() ? "restoreOn" : "restoreOff") }) +
-          " " + language.message("restoreHereRisk"), "info");
+        await commandInfo(ctx, language.message("restoreHelp", { state: language.message(restorationEnabled() ? "restoreOn" : "restoreOff") }) +
+          " " + language.message("restoreHereRisk"));
         return;
       }
-      restoreGeneration++;
+      revokeRequests();
       pendingRestoreChanges++;
       try {
         await preferences.save({ restoreEnabled: choice === "on" });
         notify(ctx, language.message("restoreSaved", { state: language.message(preferences.restoreEnabled ? "restoreOn" : "restoreOff") }) + " " +
           language.message(preferences.restoreEnabled ? "restorePolicy" : "restoreDisabled"), "info");
       } catch (error) {
-        reportError(ctx, language.message("preferences_failed") + " " + String(error));
+        reportError(ctx, preferenceFailure(error));
       } finally { pendingRestoreChanges--; }
     },
-  });
-  registerRestoreCommand();
-  const registerDepthCommand = () => pi.registerCommand("tree-versioning-repository-depth", {
-    description: language.message("repositoryDepthCommand"),
+  }, {
+    name: "tree-versioning-repository-depth", descriptionKey: "repositoryDepthCommand",
     handler: async (args, ctx) => {
       const choice = args.trim();
       try {
-        const root = activeWorkspace?.root ?? await workspaceRoot(ctx.cwd);
+        const root = activeWorkspace?.root ?? await workspaceRoot(sessionDirectory(ctx));
         if (choice && /^(0|[1-9][0-9]*)$/.test(choice) && isSearchDepth(Number(choice))) {
           await preferences.saveRepositoryDepth(root, Number(choice));
           notify(ctx, language.message("repositoryDepthSaved", { depth: Number(choice) }), "info");
@@ -161,12 +208,10 @@ export default async function treeVersioning(pi: ExtensionAPI) {
         notify(ctx, language.message("repositoryDepthHelp", { depth: preferences.repositoryDepth(root) }) + "\n" +
           (coverage ? language.message("repositoryCoverage", { depth: coverage.searchDepth,
             repositories: terminalText(JSON.stringify(coverage.repositories)) }) : language.message("repositoryCoverageUnavailable")), "info");
-      } catch (error) { reportError(ctx, language.message("preferences_failed") + " " + String(error)); }
+      } catch (error) { reportError(ctx, preferenceFailure(error)); }
     },
-  });
-  registerDepthCommand();
-  const registerLanguageCommand = () => pi.registerCommand("tree-versioning-language", {
-    description: language.message("languageCommand"),
+  }, {
+    name: "tree-versioning-language", descriptionKey: "languageCommand",
     getArgumentCompletions: prefix => ["en", "zh-CN", "auto"].filter(value => value.startsWith(prefix)).map(value => ({ value, label: value })),
     handler: async (args, ctx) => {
       const choice = args.trim();
@@ -176,28 +221,26 @@ export default async function treeVersioning(pi: ExtensionAPI) {
       }
       try {
         await preferences.save({ language: choice });
-        registerLanguageCommand();
-        registerDiffCommand();
-        registerRestoreCommand();
-        registerDepthCommand();
         notify(ctx, language.message("languageSaved", { preference: choice }), "info");
       } catch (error) {
-        reportError(ctx, language.message("preferences_failed") + " " + String(error));
-      }
+        reportError(ctx, preferenceFailure(error));
+      } finally { registerCommands(); }
     },
-  });
-  registerLanguageCommand();
+  }];
+  function registerCommands() {
+    for (const { name, descriptionKey, ...options } of commands) {
+      pi.registerCommand(name, { ...options, description: language.message(descriptionKey) });
+    }
+  }
+  registerCommands();
   pi.registerEntryRenderer<CheckpointEntryData>(checkpointEntryType, (entry, options, theme) =>
     diffView(entry.data?.diff, language, options, theme));
   pi.on("session_start", async (event, ctx) => {
     if (ctx.mode === "tui") {
       ctx.ui.addAutocompleteProvider(current => {
-        const descriptions = ([
-          { name: "tree-versioning-language", key: "languageCommand" },
-          { name: diffCommandName, key: "diffCommand" },
-          { name: "tree-versioning-restore", key: "restoreCommand" },
-          { name: "tree-versioning-repository-depth", key: "repositoryDepthCommand" },
-        ] as const).map(({ name, key }) => ({ name, key, cached: language.message(key) }));
+        // Pi's provider caches the initial descriptions with host metadata around them.
+        const descriptions = new Map(commands.map(({ name, descriptionKey }) =>
+          [name, { key: descriptionKey, cached: language.message(descriptionKey) }]));
         return {
           triggerCharacters: current.triggerCharacters,
           async getSuggestions(lines, cursorLine, cursorCol, options) {
@@ -206,7 +249,7 @@ export default async function treeVersioning(pi: ExtensionAPI) {
             return {
               ...suggestions,
               items: suggestions.items.map(item => {
-                const description = descriptions.find(value => value.name === item.value.replace(/:\d+$/, ""));
+                const description = descriptions.get(item.value.replace(/:\d+$/, ""));
                 return description ? { ...item, description: item.description?.replace(description.cached,
                   language.message(description.key)) } : item;
               }),
@@ -217,10 +260,15 @@ export default async function treeVersioning(pi: ExtensionAPI) {
         };
       });
     }
-    if (preferenceError) notify(ctx, language.message("preferences_failed") + " " + String(preferenceError), "error");
-    let restoreFork = false;
+    if (preferenceError) notify(ctx, preferenceFailure(preferenceError), "error");
+    // Authorize at most this child landing in this generation, not whichever
+    // position happens to be current when the asynchronous copy finishes.
+    let authorizedLanding: SessionPosition | undefined, startupFailure: string | undefined;
+    let shouldRestore = false;
     try {
-      const session = position(ctx);
+      const session = { ...position(ctx), sessionCreatedAt: ctx.sessionManager.getHeader()?.timestamp };
+      const forkAllowed = event.reason === "fork" && startupAuthorization?.allowed === true;
+      if (forkAllowed) authorizedLanding = pendingLanding = session;
       skippedSessionId = undefined;
       activeWorkspace = undefined;
       const initialized = await files.initialize(session, event, root => preferences.repositoryDepth(root));
@@ -228,7 +276,6 @@ export default async function treeVersioning(pi: ExtensionAPI) {
         skippedSessionId = session.sessionId;
       } else {
         const { baseline, created, workspaceRoot: root, coverage } = initialized;
-        restoreFork = initialized.restore;
         activeWorkspace = { root, coverage };
         if (created) {
           pi.appendEntry("tree-versioning.baseline", baseline);
@@ -239,15 +286,19 @@ export default async function treeVersioning(pi: ExtensionAPI) {
             repositories: terminalText(JSON.stringify(coverage.repositories)) }), "info");
         }
         notify(ctx, language.message(preferences.restoreEnabled ? "restorePolicy" : "restoreDisabled"), "info");
+        shouldRestore = initialized.restore && forkAllowed;
       }
     } catch (error) {
-      const reason = error instanceof VersioningError ? language.message(error.code) : String(error);
-      reportError(ctx, event.reason === "fork" ? language.message("inheritanceFailed") + " " + reason : language.message("startupFailed", { reason }));
+      const reason = errorReason(error);
+      startupFailure = event.reason === "fork" ? language.message("inheritanceFailed") + " " + reason : language.message("startupFailed", { reason });
     }
-    if (restoreFork) await restore(position(ctx), ctx);
+    try {
+      if (startupFailure) reportError(ctx, startupFailure);
+      if (shouldRestore && authorizedLanding) await restore(authorizedLanding, ctx, "native", startupAuthorization);
+    } finally { releaseLanding(authorizedLanding); }
     await refreshRoundPreview(ctx);
     // Report optional preference failures only after independent file-history initialization.
-    if (preferenceError && !ctx.hasUI) throw new Error(language.message("preferences_failed") + " " + String(preferenceError));
+    if (preferenceError && !ctx.hasUI) throw new Error(preferenceFailure(preferenceError));
   });
   pi.on("agent_settled", async (_event, ctx) => {
     if (isFileVersioningSkipped(ctx)) return;
@@ -262,8 +313,7 @@ export default async function treeVersioning(pi: ExtensionAPI) {
       // One publication keeps the association and its display on the same native branch.
       pi.appendEntry(checkpointEntryType, { ...checkpoint, diff: comparison });
     } catch (error) {
-      const reason = error instanceof VersioningError ? language.message(error.code) : String(error);
-      reportError(ctx, language.message("checkpointFailed", { reason }));
+      reportError(ctx, language.message("checkpointFailed", { reason: errorReason(error) }));
       return;
     }
     if (recorded.comparison.status === "error") {
@@ -271,7 +321,8 @@ export default async function treeVersioning(pi: ExtensionAPI) {
     }
   });
 
-  const restore = async (destination: SessionPosition, ctx: ExtensionContext, mode: "native" | "here" = "native") => {
+  const restore = async (destination: SessionPosition, ctx: ExtensionContext, mode: "native" | "here", permit: RestorePermit | undefined,
+    existingChildren = metadataChildren(destination.entries, destination.leafId)) => {
     const here = mode === "here";
     if (!here && isFileVersioningSkipped(ctx)) return;
     if (!restorationEnabled()) {
@@ -284,15 +335,11 @@ export default async function treeVersioning(pi: ExtensionAPI) {
     }
     // An unconfirmed request must not cancel an in-flight native restore.
     const hereRequest = here ? ++hereGeneration : undefined;
-    let generation = here ? restoreGeneration : ++restoreGeneration;
     const stillCurrent = () => {
-      if (!active || !restorationEnabled() || generation !== restoreGeneration || !ctx.isIdle()) return false;
-      if (here) return hereRequest === hereGeneration && ctx.sessionManager.getSessionId() === destination.sessionId &&
-        ctx.sessionManager.getLeafId() === destination.leafId;
-      const branch = ctx.sessionManager.getBranch();
-      const index = destination.leafId === null ? -1 : branch.findIndex(entry => entry.id === destination.leafId);
-      return (destination.leafId === null || index !== -1) &&
-        branch.slice(index + 1).every(entry => entry.type === "session_info" || entry.type === "label");
+      if (!active || !restorationEnabled()) return false;
+      supersedeWritesIfMoved(ctx);
+      return !!permit?.allowed && ctx.isIdle() && (!here || hereRequest === hereGeneration) &&
+        isRestoreDestinationCurrent(destination, mode, ctx.sessionManager, existingChildren);
     };
     const describeTarget = (target: RestoreTarget) => {
       const [preview, success] = target.kind === "baseline" ? ["restoreHereBaseline", "restoredBaseline"] as const :
@@ -302,7 +349,10 @@ export default async function treeVersioning(pi: ExtensionAPI) {
         nodeId: target.kind === "checkpoint" ? terminalText(target.nodeId) : "" } };
     };
     try {
-      if (here && !stillCurrent()) throw new VersioningError("restore_superseded", "The session is not idle.");
+      // During another before-tree hook Pi is temporarily busy even if that
+      // operation will not move. Native scans are read-only; require idle at
+      // the write boundary, not before scanning. Manual consent still needs it now.
+      if (here && !stillCurrent()) throw new VersioningError("restore_superseded", "The restore destination is no longer current.");
       if (isFileVersioningSkipped(ctx)) throw new VersioningError("no_baseline", "File versioning was skipped at session start.");
       const restored = await files.restore(destination, stillCurrent, here ? async target => {
         const { preview, values } = describeTarget(target);
@@ -312,7 +362,7 @@ export default async function treeVersioning(pi: ExtensionAPI) {
         if (confirmed === true) {
           if (!stillCurrent()) throw new VersioningError("restore_superseded", "The confirmed restore is no longer current.");
           // Only a current, approved request can supersede another restore still scanning.
-          generation = ++restoreGeneration;
+          permit = revokeRequests();
           return true;
         }
         if (active) {
@@ -333,7 +383,17 @@ export default async function treeVersioning(pi: ExtensionAPI) {
     }
   };
   pi.on("session_tree", async (event, ctx) => {
-    if (event.newLeafId !== event.oldLeafId) await restore({ ...position(ctx), leafId: event.newLeafId }, ctx);
+    if (!active) return;
+    if (event.newLeafId === event.oldLeafId) { navigation.finishNoop(event.oldLeafId, ctx); return; }
+    supersedeWritesIfMoved(ctx);
+    const move = navigation.claim(event, ctx.sessionManager);
+    const landing = { ...position(ctx), leafId: event.newLeafId };
+    const permit = move?.permit?.allowed ? supersedeWrites() : undefined;
+    if (permit) pendingLanding = landing;
+    // A delayed event still reports missing history, but without a permit it
+    // cannot authorize a write or cancel a newer restore.
+    try { await restore(landing, ctx, "native", permit, move?.existingChildren); }
+    finally { releaseLanding(landing); }
   });
   pi.on("session_tree", async (event, ctx) => {
     // Never append a card to the native branch just to display an existing one.

@@ -11,7 +11,7 @@ test("startup explains native navigation's overwrite policy in the selected lang
   const app = await load(workspace);
   try {
     for (const locale of ["en", "zh-CN"] as const) {
-      await app.command(locale);
+      await app.runLanguageCommand(locale);
       await writeFile(join(workspace.cwd, "notes.txt"), "manual edit remains\n");
       app.notices.length = 0;
       await app.session.reload();
@@ -39,7 +39,7 @@ test("native tool-result and user-message destinations restore only their actual
     await app.session.prompt("Round with a tool.");
     const toolNode = app.manager.getEntries().find(entry => entry.type === "message" && entry.message.role === "toolResult")!;
     const catalog = (await app.checkpoints()).details as any;
-    await app.command("zh-CN");
+    await app.runLanguageCommand("zh-CN");
     await app.session.navigateTree(toolNode.id, { summarize: false });
     assert.equal(app.manager.getLeafId(), toolNode.id);
     assert.equal(await readFile(join(workspace.cwd, "notes.txt"), "utf8"), "common checkpoint\n");

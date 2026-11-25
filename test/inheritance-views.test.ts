@@ -48,7 +48,7 @@ for (const operation of ["fork", "clone"] as const) {
       assert.match(render(), /Round diff/);
       assert.match(render(), /中文-code.ts/);
       assert.match(render(), /const greeting = '原始 English';/);
-      await host.app.command("zh-CN");
+      await host.app.runLanguageCommand("zh-CN");
       assert.match(render(), /轮次差异/);
       assert.deepEqual((await host.app.diff({ scope: "turn" })).details, comparison);
       assert.deepEqual((await host.app.checkpoints()).details, catalog);
@@ -62,7 +62,7 @@ for (const operation of ["fork", "clone"] as const) {
       reopened = await load(workspace, SessionManager.open(childFile));
       const renderReopened = mountCard(reopened, childCard);
       assert.match(renderReopened(), /轮次差异/);
-      await reopened.command("en");
+      await reopened.runLanguageCommand("en");
       assert.match(renderReopened(), /Round diff/);
       assert.match(renderReopened(), /const greeting = '原始 English';/);
       assert.deepEqual((await reopened.diff({ scope: "turn" })).details, comparison);

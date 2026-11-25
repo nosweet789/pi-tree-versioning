@@ -272,7 +272,7 @@ test("here asks in Chinese before restoring the applicable baseline and leaves f
   } });
   t.after(() => dispose(app.session));
   const notes = join(workspace.cwd, "notes.txt");
-  await app.command("zh-CN");
+  await app.runLanguageCommand("zh-CN");
   const { baseline } = (await app.checkpoints()).details as { baseline: { id: string } };
   const leaf = app.manager.getLeafId();
   await writeFile(notes, "unsnapshotted edit\n");
