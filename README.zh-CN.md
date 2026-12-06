@@ -8,7 +8,7 @@
 
 ## 安装
 
-最低支持的宿主版本是 **Pi 1.5.2**（`@earendil-works/pi-coding-agent`）。还需要 Git、Node.js 和 npm 命令行客户端。
+扩展适配 **最新版 Pi**（`@earendil-works/pi-coding-agent`）。还需要 Git、Node.js 和 npm 命令行客户端。
 
 ```sh
 pi install git:github.com/nosweet789/pi-tree-versioning

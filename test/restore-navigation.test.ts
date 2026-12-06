@@ -58,6 +58,43 @@ test("native tool-result and user-message destinations restore only their actual
   } finally { dispose(app.session); }
 });
 
+for (const kind of ["user", "custom"] as const) for (const summarize of [false, true]) for (const restore of [false, true]) {
+  test(`selecting the current ${kind} message preserves the native landing (summary: ${summarize}, restore: ${restore})`, async () => {
+    const workspace = await fixture();
+    const preparations: { target: string; oldLeaf: string | null; ancestor: string | null; entries: string[] }[] = [];
+    const app = await load(workspace, undefined, { extensionFactories: [pi => {
+      pi.on("session_before_tree", event => {
+        const preparation = event.preparation;
+        preparations.push({ target: preparation.targetId, oldLeaf: preparation.oldLeafId, ancestor: preparation.commonAncestorId,
+          entries: preparation.entriesToSummarize.map(entry => entry.id) });
+        return preparation.userWantsSummary ? { summary: { summary: "Abandoned message" } } : undefined;
+      });
+    }] });
+    const notes = join(workspace.cwd, "notes.txt");
+    try {
+      await useModel(app, () => responseStream({ content: [{ type: "text", text: "Done." }] }));
+      await writeFile(notes, "saved checkpoint\n");
+      await app.session.prompt("Save the checkpoint.");
+      const checkpoint = ((await app.checkpoints()).details as any).checkpoints[0];
+      if (!restore) await app.session.prompt("/tree-versioning-restore off");
+      const parent = app.manager.getLeafId();
+      const text = "Message to revisit";
+      const target = kind === "user" ? app.manager.appendMessage({ role: "user", content: text, timestamp: Date.now() }) :
+        app.manager.appendCustomMessageEntry("fixture.message", text, true);
+      assert.equal(app.manager.getLeafId(), target);
+      await writeFile(notes, "manual edit\n");
+      const result = await app.session.navigateTree(target, { summarize });
+      assert.equal(result.editorText, text);
+      assert.deepEqual(preparations, [{ target, oldLeaf: target, ancestor: parent, entries: [target] }]);
+      assert.equal(summarize ? result.summaryEntry?.parentId : app.manager.getLeafId(), parent);
+      assert.equal((await app.checkpoints()).isError, false);
+      assert.equal(((await app.checkpoints()).details as any).current.snapshot.id, checkpoint.id);
+      assert.equal(await readFile(notes, "utf8"), restore ? "saved checkpoint\n" : "manual edit\n");
+      assert.deepEqual(app.errors, []);
+    } finally { dispose(app.session); }
+  });
+}
+
 test("cancelled, failed, and no-op native navigation never restores unsnapshotted files", async () => {
   const workspace = await fixture();
   let cancel = false;

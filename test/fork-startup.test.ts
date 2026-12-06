@@ -65,6 +65,37 @@ for (const persistent of [true, false]) for (const operation of ["fork", "clone"
   });
 }
 
+for (const operation of ["fork", "clone"] as const) test(`a usage entry appended during ${operation} startup preserves inherited history`, async () => {
+  const workspace = await fixture();
+  const notes = join(workspace.cwd, "notes.txt");
+  const addon = join(workspace.root, "startup-usage.ts");
+  await writeFile(addon, `export default pi => pi.on("session_start", event => {
+    if (event.reason === "fork") pi.appendUsage({
+      kind: "subagent", provider: "fixture", model: "fixture",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+    });
+  });`);
+  const host = await loadRuntime(workspace, undefined, { leadingExtensions: [addon] });
+  try {
+    await useModel(host.app, () => responseStream({ content: [{ type: "text", text: "Done." }] }));
+    await writeFile(notes, "saved checkpoint\n");
+    await host.app.session.prompt("Save the shared state.");
+    const source = (await host.app.checkpoints()).details as any;
+    const user = host.app.manager.appendMessage({ role: "user", content: "Fork here", timestamp: Date.now() });
+    await writeFile(notes, "manual edit\n");
+    await host.runtime.fork(user, { position: operation === "fork" ? "before" : "at" });
+    const result = await host.app.checkpoints();
+    assert.equal(result.isError, false, JSON.stringify(result.details));
+    const child = result.details as any;
+    assert.equal(child.baseline.id, source.baseline.id);
+    assert.equal(child.current.snapshot.id, source.checkpoints[0].id);
+    assert.equal(host.app.manager.getLeafEntry()?.type, "usage");
+    assert.equal(await readFile(notes, "utf8"), operation === "fork" ? "saved checkpoint\n" : "manual edit\n");
+    assert.deepEqual(host.app.errors, []);
+  } finally { await host.runtime.dispose(); }
+});
+
 for (const copy of ["ephemeral", "persisted", "legacy"] as const) for (const cleared of [false, true]) {
   test(`${copy} clone binds only the native label when startup repeats a ${cleared ? "cleared" : "copied"} source label`, async t => {
     // Label timestamps have only millisecond resolution; the copy must not

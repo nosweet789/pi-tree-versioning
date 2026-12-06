@@ -92,7 +92,7 @@ export function viewFixture(mode: "regular" | "fullscreen" = "regular", widgetRo
           assert.equal(draft.getValue(), "Unsubmitted draft");
           assert.equal(draft.focused, true);
           input("!");
-          assert.equal(draft.getValue(), "!Unsubmitted draft", "Typing must return to the original input");
+          assert.equal(draft.getValue(), "Unsubmitted draft!", "Typing must return to the original input");
           assert.equal(tui.hasOverlay(), false);
         }).catch(error => { inspectionError ??= error; reject(error); });
       });

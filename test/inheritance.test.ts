@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { fixture } from "./harness.ts";
@@ -84,6 +84,44 @@ for (const operation of ["fork", "clone"] as const) {
       await host.app.session.reload();
       assert.equal(((await host.app.checkpoints()).details as any).baseline.id, source.baseline.id);
       assert.equal(await readFile(join(workspace.cwd, "notes.txt"), "utf8"), expected);
+    } finally { await host.runtime.dispose(); }
+  });
+}
+
+for (const customDirectory of [false, true]) for (const operation of ["fork", "clone"] as const) {
+  test(`${operation} inherits a reopened session using its ${customDirectory ? "custom" : "default"} session directory`, async () => {
+    const workspace = await fixture();
+    const notes = join(workspace.cwd, "notes.txt");
+    const source = await loadRuntime(workspace);
+    let sourceFile: string;
+    let history: any;
+    try {
+      await useModel(source.app, () => responseStream({ content: [{ type: "text", text: "Done." }] }));
+      await writeFile(notes, "saved checkpoint\n");
+      await source.app.session.prompt("Save the source state.");
+      history = (await source.app.checkpoints()).details;
+      sourceFile = source.app.manager.getSessionFile()!;
+    } finally { await source.runtime.dispose(); }
+
+    const manager = SessionManager.open(sourceFile!, customDirectory ? dirname(sourceFile!) : undefined);
+    const destinationDirectory = manager.getSessionDir();
+    assert.equal(manager.getCustomSessionDir(), customDirectory ? dirname(sourceFile!) : undefined);
+    if (!customDirectory) assert.notEqual(destinationDirectory, dirname(sourceFile!));
+    const host = await loadRuntime(workspace, manager);
+    try {
+      const user = manager.appendMessage({ role: "user", content: "Fork here", timestamp: Date.now() });
+      await writeFile(notes, "manual edit\n");
+      await host.runtime.fork(user, { position: operation === "fork" ? "before" : "at" });
+      const result = await host.app.checkpoints();
+      assert.equal(result.isError, false, JSON.stringify(result.details));
+      const child = result.details as any;
+      assert.equal(dirname(host.app.manager.getSessionFile()!), destinationDirectory);
+      assert.equal(child.baseline.id, history.baseline.id);
+      assert.equal(child.current.snapshot.id, history.checkpoints[0].id);
+      assert.equal(await readFile(notes, "utf8"), operation === "fork" ? "saved checkpoint\n" : "manual edit\n");
+      await host.app.session.reload();
+      assert.equal(((await host.app.checkpoints()).details as any).baseline.id, history.baseline.id);
+      assert.deepEqual(host.app.errors, []);
     } finally { await host.runtime.dispose(); }
   });
 }

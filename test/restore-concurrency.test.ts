@@ -4,7 +4,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { dispose, fixture, gate as createGate, load, type Fixture } from "./harness.ts";
-import { responseStream, useModel } from "./agent-fixture.ts";
+import { assistant, responseStream, useModel } from "./agent-fixture.ts";
 import { pauseGitScan } from "./git-gate.ts";
 import { loadRuntime } from "./runtime-fixture.ts";
 
@@ -18,7 +18,7 @@ async function pausePreferenceWrites(workspace: Fixture) {
   return { release: held.open, finished };
 }
 
-for (const action of ["rename", "reload", "new-round"] as const) {
+for (const action of ["rename", "usage", "reload", "new-round"] as const) {
   test(`a pending restore handles ${action} without overwriting newer work`, { timeout: 15000 }, async () => {
     const workspace = await fixture();
     const app = await load(workspace);
@@ -33,6 +33,7 @@ for (const action of ["rename", "reload", "new-round"] as const) {
       navigation = app.session.navigateTree(target.nodeId, { summarize: false });
       await gate.wait();
       if (action === "rename") app.session.setSessionName("Renamed while restoring");
+      else if (action === "usage") app.manager.appendUsage("subagent", "fixture", "fixture", assistant({ content: [] }).usage);
       else if (action === "reload") await app.session.reload();
       else {
         await writeFile(join(workspace.cwd, "notes.txt"), "newer round\n");
@@ -43,7 +44,7 @@ for (const action of ["rename", "reload", "new-round"] as const) {
       await navigation;
       assert.equal(app.manager.getLeafId(), leaf);
       assert.equal(await readFile(join(workspace.cwd, "notes.txt"), "utf8"),
-        action === "rename" ? "committed\n" : action === "reload" ? "manual edit\n" : "newer round\n");
+        action === "rename" || action === "usage" ? "committed\n" : action === "reload" ? "manual edit\n" : "newer round\n");
       assert.deepEqual(app.errors, []);
     } finally {
       await gate?.release();
@@ -52,6 +53,56 @@ for (const action of ["rename", "reload", "new-round"] as const) {
     }
   });
 }
+
+test("a usage entry appended before the tree notification does not block restoration", async () => {
+  const workspace = await fixture();
+  const addon = join(workspace.root, "record-usage.ts");
+  await writeFile(addon, `export default pi => pi.on("session_tree", () => pi.appendUsage({
+    kind: "subagent", provider: "fixture", model: "fixture",
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+  }));`);
+  const app = await load(workspace, undefined, { leadingExtensions: [addon] });
+  const notes = join(workspace.cwd, "notes.txt");
+  try {
+    await useModel(app, () => responseStream({ content: [{ type: "text", text: "Done." }] }));
+    await writeFile(notes, "saved target\n");
+    await app.session.prompt("Save the target.");
+    const target = ((await app.checkpoints()).details as any).checkpoints[0];
+    await app.session.prompt("Continue the branch.");
+    await writeFile(notes, "manual edit\n");
+    await app.session.navigateTree(target.nodeId, { summarize: false });
+    assert.equal(app.manager.getLeafEntry()?.type, "usage");
+    assert.equal(await readFile(notes, "utf8"), "saved target\n");
+    assert.deepEqual(app.errors, []);
+  } finally { dispose(app.session); }
+});
+
+test("a pending restore cannot follow an existing usage entry onto a different branch", { timeout: 15000 }, async () => {
+  const workspace = await fixture();
+  const app = await load(workspace);
+  let gate: Awaited<ReturnType<typeof pauseGitScan>> | undefined;
+  let navigation: Promise<unknown> | undefined;
+  const notes = join(workspace.cwd, "notes.txt");
+  try {
+    await useModel(app, () => responseStream({ content: [{ type: "text", text: "Done." }] }));
+    await app.session.prompt("Save a target.");
+    const target = ((await app.checkpoints()).details as any).checkpoints[0].nodeId;
+    await app.session.prompt("Continue elsewhere.");
+    const origin = app.manager.getLeafId()!;
+    app.manager.branch(target);
+    const existing = app.manager.appendUsage("subagent", "fixture", "fixture", assistant({ content: [] }).usage);
+    app.manager.branch(origin);
+    await writeFile(notes, "manual edit\n");
+    gate = await pauseGitScan(workspace);
+    navigation = app.session.navigateTree(target, { summarize: false });
+    await gate.wait();
+    app.manager.branch(existing.id);
+    await gate.release();
+    await navigation;
+    assert.equal(await readFile(notes, "utf8"), "manual edit\n");
+  } finally { await gate?.release(); await navigation; dispose(app.session); }
+});
 
 for (const delayFirstEvent of [false, true]) for (const second of ["cancelled", "same landing"] as const) {
   test(`a ${second} second tree operation preserves the first restore (delayed notification: ${delayFirstEvent})`, { timeout: 15000 }, async () => {

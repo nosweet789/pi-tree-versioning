@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { encodeITerm2 } from "@earendil-works/pi-tui";
-import { responseStream, useModel } from "./agent-fixture.ts";
+import { assistant, responseStream, useModel } from "./agent-fixture.ts";
 import { damageCheckpoint } from "./fault-fixture.ts";
 import { pauseGitScan } from "./git-gate.ts";
 import { dispose, fixture, git, load } from "./harness.ts";
@@ -75,6 +75,22 @@ test("here shows the exact checkpoint and overwrite risks before restoring witho
   assert.equal(git(workspace.cwd, "rev-parse", "HEAD"), head);
   assert.equal(git(workspace.cwd, "symbolic-ref", "HEAD"), branch);
   assert.deepEqual(await readFile(join(workspace.cwd, ".git", "index")), index);
+});
+
+test("here does not reuse confirmation after a usage entry changes the current position", async () => {
+  const workspace = await fixture();
+  let app: Awaited<ReturnType<typeof load>>;
+  app = await load(workspace, undefined, { confirm: async () => {
+    app.manager.appendUsage("subagent", "fixture", "fixture", assistant({ content: [] }).usage);
+    return true;
+  } });
+  const notes = join(workspace.cwd, "notes.txt");
+  try {
+    await writeFile(notes, "manual edit\n");
+    await app.session.prompt("/tree-versioning-restore here");
+    assert.equal(app.manager.getLeafEntry()?.type, "usage");
+    assert.equal(await readFile(notes, "utf8"), "manual edit\n");
+  } finally { dispose(app.session); }
 });
 
 test("regular terminal here can be cancelled with Escape and requires an explicit restore key", { timeout: 10_000 }, async t => {

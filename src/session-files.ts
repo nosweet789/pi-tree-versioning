@@ -1022,7 +1022,8 @@ export class SessionFiles {
     let leaf = tip;
     const atDestination = tail.every(entry => {
       if (entry.parentId !== leaf || !(entry.type === "model_change" || entry.type === "thinking_level_change" ||
-          entry.type === "session_info" || entry.type === "label" || entry.type === "custom" && !entry.customType.startsWith("tree-versioning."))) return false;
+          entry.type === "session_info" || entry.type === "label" || entry.type === "usage" ||
+          entry.type === "custom" && !entry.customType.startsWith("tree-versioning."))) return false;
       leaf = entry.id;
       return true;
     }) && leaf === position.leafId;

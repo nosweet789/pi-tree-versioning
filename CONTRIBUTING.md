@@ -33,11 +33,4 @@ This checks the `npm pack --dry-run --json` file list against an actual archive,
 
 ## Host compatibility
 
-The minimum supported Pi version is **1.5.2**. `npm ci` installs the development version locked in [package-lock.json](package-lock.json), currently **1.7.0**. To check both, run the build, test, and packaging commands above with the lockfile first. Then, **in a separate disposable checkout**, pin the Pi development packages together and repeat the checks:
-
-```sh
-npm install --save-dev --save-exact @earendil-works/pi-coding-agent@1.5.2 @earendil-works/pi-ai@1.5.2 @earendil-works/pi-tui@1.5.2
-npm run build
-npm test
-npm run test:package
-```
+The extension targets the latest version of Pi. `npm ci` installs the Pi development packages locked in [package-lock.json](package-lock.json). Run the build, test, and packaging commands above with the latest Pi release.

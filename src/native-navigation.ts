@@ -3,9 +3,13 @@ import type { RestorePermit, SessionPosition } from "./session-files.ts";
 
 type Manager = ExtensionContext["sessionManager"];
 
+function isTrailingNavigationMetadata(entry: SessionEntry) {
+  return entry.type === "label" || entry.type === "session_info" || entry.type === "usage";
+}
+
 export function metadataChildren(entries: readonly SessionEntry[], parentId: string | null) {
   return new Set(entries.filter(child => child.parentId === parentId &&
-    (child.type === "label" || child.type === "session_info" || child.type === "branch_summary")).map(child => child.id));
+    (isTrailingNavigationMetadata(child) || child.type === "branch_summary")).map(child => child.id));
 }
 
 export function isRestoreDestinationCurrent(destination: Pick<SessionPosition, "sessionId" | "leafId">, mode: "native" | "here",
@@ -18,7 +22,7 @@ export function isRestoreDestinationCurrent(destination: Pick<SessionPosition, "
   const suffix = branch.slice(index + 1);
   return (destination.leafId === null || index !== -1) &&
     !(suffix[0] && existingChildren?.has(suffix[0].id)) &&
-    suffix.every(entry => entry.type === "session_info" || entry.type === "label");
+    suffix.every(isTrailingNavigationMetadata);
 }
 
 interface TreeRequest {
