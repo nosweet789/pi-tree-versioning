@@ -67,10 +67,11 @@ async function inspectLoaded(workspace: Fixture, args: string[] = [], language =
   } finally { await client.stop(); }
 }
 
-test("the local archive includes its explicit entry, both languages, license, and only distribution files", async context => {
+test("the npm archive is discoverable, contains distribution files, and loads after installation", async context => {
   const manifest = JSON.parse(await readFile(join(sourceRoot, "package.json"), "utf8"));
   assert.equal(manifest.name, "pi-tree-versioning");
-  assert.equal(manifest.private, true, "Git distribution must not enable npm publishing");
+  assert.notEqual(manifest.private, true, "npm publishing must be enabled");
+  assert.ok(manifest.keywords?.includes("pi-package"), "The Pi package catalog must be able to discover the package");
   assert.deepEqual(manifest.repository, { type: "git", url: "git+https://github.com/nosweet789/pi-tree-versioning.git" });
   assert.deepEqual(manifest.pi.extensions, ["./src/index.ts"]);
   assert.equal(manifest.license, "MIT");
@@ -98,6 +99,16 @@ test("the local archive includes its explicit entry, both languages, license, an
   assert.match(license, /^MIT License\n\nCopyright \(c\) 2026 nosweet789\n/);
   assert.match(license, /Permission is hereby granted, free of charge/);
   assert.match(license, /THE SOFTWARE IS PROVIDED "AS IS"/);
+
+  const workspace = await fixture();
+  const prefix = join(workspace.root, "npm-install");
+  await mkdir(prefix);
+  await run("npm", ["install", "--prefix", prefix, "--omit=dev", "--legacy-peer-deps", "--ignore-scripts", "--no-audit", "--no-fund", archive]);
+  const installed = await realpath(join(prefix, "node_modules", manifest.name));
+  await assertRuntimeDependencies(prefix);
+  const args = ["--no-extensions", "-e", installed];
+  assert.equal(await inspectLoaded(workspace, args), installed);
+  await inspectLoaded(workspace, args, "zh-CN");
   context.diagnostic(JSON.stringify({ archive: packed.filename, bytes: packed.size, shasum: packed.shasum, files: paths }));
 });
 
@@ -148,8 +159,8 @@ async function verifyInstalledRuntime(installed: string) {
     result.stdout.split("\n").filter(line => /^(?:ℹ|# (?:tests|pass|fail|skipped))/.test(line)).join("\n");
 }
 
-async function assertRuntimeDependencies(installed: string) {
-  const files = await readdir(join(installed, "node_modules"), { recursive: true });
+async function assertRuntimeDependencies(root: string) {
+  const files = await readdir(join(root, "node_modules"), { recursive: true });
   assert.ok(files.includes("diff/package.json"), "The declared runtime dependency must be installed");
   assert.ok(!files.some(path => /(?:^|\/)(?:@earendil-works|typebox)(?:\/|$)/.test(path)), "Host packages must not be installed");
 }

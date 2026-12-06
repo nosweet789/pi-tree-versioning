@@ -11,6 +11,12 @@ Keep file history alongside pi's native session tree: save checkpoints after eac
 The extension supports the **latest version of Pi** (`@earendil-works/pi-coding-agent`). You also need Git, Node.js, and the npm CLI.
 
 ```sh
+pi install npm:pi-tree-versioning
+```
+
+Alternatively, install directly from Git:
+
+```sh
 pi install git:github.com/nosweet789/pi-tree-versioning
 ```
 
@@ -19,7 +25,7 @@ Pi downloads the extension and installs its dependencies. Start pi in the Git pr
 To try it for one invocation:
 
 ```sh
-pi -e git:github.com/nosweet789/pi-tree-versioning
+pi -e npm:pi-tree-versioning
 ```
 
 Temporary loading leaves package declarations unchanged. Downloaded files are cached, and session history, snapshots, and saved extension preferences use their normal storage.
@@ -29,11 +35,11 @@ Temporary loading leaves package declarations unchanged. Downloaded files are ca
 ### Update or remove
 
 ```sh
-pi update git:github.com/nosweet789/pi-tree-versioning
-pi remove git:github.com/nosweet789/pi-tree-versioning
+pi update npm:pi-tree-versioning
+pi remove npm:pi-tree-versioning
 ```
 
-Use the same scope as installation, adding `--local` for a project install. Plain `pi update` updates pi itself. To pin an extension version, append `@<tag-or-commit>` to its Git source, using an existing tag or commit. Removing the extension leaves saved snapshots on disk.
+Use the same source and scope as installation, adding `--local` for a project install. Plain `pi update` updates pi itself. To pin an extension version, append `@<version>` to its npm source or `@<tag-or-commit>` to its Git source. Pinned sources do not update to newer versions. Removing the extension leaves saved snapshots on disk.
 
 ### Load a local checkout
 

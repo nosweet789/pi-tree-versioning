@@ -11,6 +11,12 @@
 扩展适配 **最新版 Pi**（`@earendil-works/pi-coding-agent`）。还需要 Git、Node.js 和 npm 命令行客户端。
 
 ```sh
+pi install npm:pi-tree-versioning
+```
+
+也可以直接从 Git 安装：
+
+```sh
 pi install git:github.com/nosweet789/pi-tree-versioning
 ```
 
@@ -19,7 +25,7 @@ pi 会下载扩展并安装依赖。随后在要处理的 Git 项目中启动 pi
 若只想在本次运行中试用：
 
 ```sh
-pi -e git:github.com/nosweet789/pi-tree-versioning
+pi -e npm:pi-tree-versioning
 ```
 
 临时加载保持安装声明不变。下载的文件会缓存，会话历史、快照和已保存的扩展偏好仍按正常方式存储。
@@ -29,11 +35,11 @@ pi -e git:github.com/nosweet789/pi-tree-versioning
 ### 更新或移除
 
 ```sh
-pi update git:github.com/nosweet789/pi-tree-versioning
-pi remove git:github.com/nosweet789/pi-tree-versioning
+pi update npm:pi-tree-versioning
+pi remove npm:pi-tree-versioning
 ```
 
-使用与安装时相同的作用域；项目安装需加 `--local`。单独运行 `pi update` 更新的是 pi 本身。若要固定扩展版本，在 Git 来源末尾加上 `@<标签或提交号>`，使用仓库中已存在的标签或提交。移除扩展后，已保存的快照仍保留在磁盘上。
+使用与安装时相同的来源和作用域；项目安装需加 `--local`。单独运行 `pi update` 更新的是 pi 本身。若要固定扩展版本，在 npm 来源末尾加上 `@<版本号>`，或在 Git 来源末尾加上 `@<标签或提交号>`。固定的来源不会更新到较新版本。移除扩展后，已保存的快照仍保留在磁盘上。
 
 ### 加载本地副本
 
