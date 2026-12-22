@@ -17,7 +17,9 @@ npm run build
 
 Pi loads [src/index.ts](src/index.ts) directly. `npm run build` calls `npm run typecheck` (`tsc --noEmit`); there is no generated bundle.
 
-[CI](.github/workflows/ci.yml) uses Node.js 22.24.0 on pull requests and pushes to `main`. After the build, run the same suite as CI:
+[CI](.github/workflows/ci.yml) uses Node.js 22.24.0. Pull requests and pushes to `main` run on Ubuntu and Windows. To run only the macOS job, select **Actions → CI → Run workflow** on GitHub or run `gh workflow run ci.yml` from the checkout.
+
+After the build, run the same tests locally:
 
 - Ubuntu and macOS: `npm test` runs the full suite.
 - Windows: `npm run test:inheritance` runs the cross-platform snapshot inheritance suite. It covers persistent and ephemeral forks and clones, restoration, and diff queries. The directory replacement regressions use native Windows renames and simulate the Windows restriction on other platforms.
