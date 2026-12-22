@@ -69,6 +69,18 @@ export function beforeSnapshotPublication(t: TestContext, artifact: "checkpoint"
   return (directory: string, run: () => Promise<void>) => { fault = { directory, run }; };
 }
 
+/** Windows cannot rename over an existing directory, even an empty one. */
+export function rejectDirectoryReplacement(t: TestContext) {
+  const rename = fsPromises.rename;
+  const mocked = t.mock.method(fsPromises, "rename", async (...args: Parameters<typeof rename>) => {
+    if (fs.lstatSync(args[1], { throwIfNoEntry: false })?.isDirectory()) {
+      throw Object.assign(new Error("EPERM: operation not permitted, rename"), { code: "EPERM", syscall: "rename" });
+    }
+    return rename(...args);
+  });
+  syncBuiltinMock(t, mocked);
+}
+
 /** Run child activity after validating the copied branch, before publishing its independent history. */
 export function beforeInheritancePublication(t: TestContext, workspace: Fixture, run: () => Promise<void>) {
   const storage = join(workspace.agentDir, "tree-versioning");

@@ -3,7 +3,7 @@ import type { CustomEntry, SessionEntry, SessionShutdownEvent, SessionStartEvent
 import { isUtf8 } from "node:buffer";
 import { accessSync, closeSync, constants, fchmodSync, lstatSync, mkdirSync, openSync, readdirSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync, type BigIntStats } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
-import { link, lstat, mkdir, mkdtemp, open, readlink, rename, rm, writeFile } from "node:fs/promises";
+import { link, lstat, mkdir, mkdtemp, open, readlink, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { formatPatch, structuredPatch } from "diff";
 import { coverageAt, coverageOf, isBaselineCoverage, projectCoverage, type BaselineCoverage } from "./baseline-coverage.ts";
@@ -1122,7 +1122,8 @@ export class SessionFiles {
       await this.assertExternalPersistence(position, root);
     }
     const { history: { anchorId, projectedCoverage, records }, restore } = this.resolveFork(position, baseline, receipt);
-    const destination = await this.storagePath(position.sessionId, true);
+    if (!(await lstat(this.storageDir)).isDirectory()) throw new Error("Snapshot storage must not traverse symbolic links");
+    const destination = this.path(position.sessionId, "");
     const staging = await mkdtemp(join(this.storageDir, ".inherit-"));
     try {
       const inheritedCheckpoints: Checkpoint[] = [];
@@ -1145,8 +1146,15 @@ export class SessionFiles {
       const inheritedBaseline: Snapshot = { ...baseline, version: 4, sessionId: position.sessionId,
         baseline: { ...baseline.baseline, anchorId }, priorEntryIds: [], projectedCoverage, inheritedCheckpoints };
       await this.publishSnapshot(join(staging, "baseline.json"), inheritedBaseline);
+      // Windows cannot rename over an existing directory. Don't pre-create it;
+      // rmdir only clears empty placeholders left by earlier failed copies.
+      const existing = await statIfPresent(destination);
+      if (existing) {
+        if (!existing.isDirectory()) throw new Error("Expected a directory for inherited snapshots.");
+        await rmdir(destination);
+      }
       // Publish the complete independent history at once, never a partial baseline.
-      await rename(staging, dirname(destination));
+      await rename(staging, destination);
     } catch (error) {
       if (error instanceof VersioningError) throw error;
       throw new VersioningError("storage_failed", String(error));

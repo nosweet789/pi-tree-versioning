@@ -6,7 +6,7 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { fixture } from "./harness.ts";
 import { loadRuntime } from "./runtime-fixture.ts";
 import { responseStream, useModel } from "./agent-fixture.ts";
-import { damageCheckpoint, failWorkspaceWrite } from "./fault-fixture.ts";
+import { damageCheckpoint, failWorkspaceWrite, rejectDirectoryReplacement, snapshotDirectory } from "./fault-fixture.ts";
 
 for (const failure of ["cancel", "invalid-entry", "missing-source"] as const) {
   test(`native fork ${failure} never restores files or leaks its restore intent into a later clone`, async () => {
@@ -151,7 +151,7 @@ for (const fault of ["missing", "corrupt"] as const) for (const operation of ["f
 }
 
 for (const persistent of [true, false]) {
-  test(`${persistent ? "persistent" : "ephemeral"} reload recovers an interrupted inheritance without retrying fork restoration`, async () => {
+  test(`${persistent ? "persistent" : "ephemeral"} reload recovers an interrupted inheritance without retrying fork restoration`, async t => {
     const workspace = await fixture();
     const storage = join(workspace.agentDir, "tree-versioning");
     const host = await loadRuntime(workspace, persistent ? undefined : SessionManager.inMemory(workspace.cwd), {}, {
@@ -171,6 +171,9 @@ for (const persistent of [true, false]) {
       assert.equal((await host.app.checkpoints()).isError, true);
       await rm(storage);
       await rename(storage + "-offline", storage);
+      // Older versions left an empty child directory after a failed Windows rename.
+      await mkdir(snapshotDirectory(workspace, host.app.manager.getSessionId()));
+      rejectDirectoryReplacement(t);
       await host.app.session.reload();
       const recovered = await host.app.checkpoints();
       assert.equal(recovered.isError, false, JSON.stringify(recovered.details));

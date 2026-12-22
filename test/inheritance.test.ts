@@ -8,7 +8,7 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { fixture } from "./harness.ts";
 import { responseStream, useModel } from "./agent-fixture.ts";
 import { loadRuntime } from "./runtime-fixture.ts";
-import { damageCheckpoint } from "./fault-fixture.ts";
+import { damageCheckpoint, rejectDirectoryReplacement } from "./fault-fixture.ts";
 
 for (const operation of ["fork", "clone"] as const) {
   test(`${operation} rebinds a checkpoint recorded at a label recreated by the host`, async () => {
@@ -60,7 +60,8 @@ for (const operation of ["fork", "clone"] as const) {
     } finally { await host.runtime.dispose(); }
   });
 
-  test(`native ${operation} inherits history in an ephemeral session across runtime replacement`, async () => {
+  test(`native ${operation} inherits history in an ephemeral session across runtime replacement`, async t => {
+    rejectDirectoryReplacement(t);
     const workspace = await fixture();
     const host = await loadRuntime(workspace, SessionManager.inMemory(workspace.cwd));
     try {
@@ -254,7 +255,8 @@ test("forking at a checkpoint inherits it even when its later association entry 
   } finally { await host.runtime.dispose(); }
 });
 
-test("native forking restores its actual predecessor and leaves later source checkpoints intact", async () => {
+test("native forking restores its actual predecessor and leaves later source checkpoints intact", async t => {
+  rejectDirectoryReplacement(t);
   const workspace = await fixture();
   const host = await loadRuntime(workspace);
   try {
@@ -285,7 +287,8 @@ test("native forking restores its actual predecessor and leaves later source che
   } finally { await host.runtime.dispose(); }
 });
 
-test("native cloning inherits the source baseline and checkpoint without restoring unsnapshotted edits", async () => {
+test("native cloning inherits the source baseline and checkpoint without restoring unsnapshotted edits", async t => {
+  rejectDirectoryReplacement(t);
   const workspace = await fixture();
   await writeFile(join(workspace.cwd, "notes.txt"), "before session\n");
   const host = await loadRuntime(workspace);
