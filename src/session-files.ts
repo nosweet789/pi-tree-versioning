@@ -503,6 +503,10 @@ export class SessionFiles {
     return join(this.storageDir, sessionId, filename);
   }
 
+  private async assertStorageDirectory(directory = this.storageDir) {
+    if (!(await lstat(directory)).isDirectory()) throw new Error("Snapshot storage must not traverse symbolic links");
+  }
+
   private async storagePath(sessionId: string, create = false, filename = "baseline.json"): Promise<string> {
     const path = this.path(sessionId, filename);
     for (const directory of [this.storageDir, dirname(path)]) {
@@ -511,7 +515,7 @@ export class SessionFiles {
         if (!create || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
         await mkdir(directory, { recursive: true, mode: 0o700 });
       }
-      if (!(await lstat(directory)).isDirectory()) throw new Error("Snapshot storage must not traverse symbolic links");
+      await this.assertStorageDirectory(directory);
     }
     return path;
   }
@@ -906,7 +910,7 @@ export class SessionFiles {
 
   private async completeInheritance(position: SessionPosition, event: SessionStartEvent, root: string | undefined, inMemoryReceipt?: ForkReceipt, receipt?: string) {
     await mkdir(this.storageDir, { recursive: true, mode: 0o700 });
-    if (!(await lstat(this.storageDir)).isDirectory()) throw new Error("Snapshot storage must not traverse symbolic links");
+    await this.assertStorageDirectory();
     // Even a failed or empty native copy must never become a new baseline on reload.
     const originPath = this.originPath(position.sessionId);
     const origin = { inherited: true, sourceFile: pendingOrigins.get(originPath)?.sourceFile };
@@ -1122,7 +1126,7 @@ export class SessionFiles {
       await this.assertExternalPersistence(position, root);
     }
     const { history: { anchorId, projectedCoverage, records }, restore } = this.resolveFork(position, baseline, receipt);
-    if (!(await lstat(this.storageDir)).isDirectory()) throw new Error("Snapshot storage must not traverse symbolic links");
+    await this.assertStorageDirectory();
     const destination = this.path(position.sessionId, "");
     const staging = await mkdtemp(join(this.storageDir, ".inherit-"));
     try {
