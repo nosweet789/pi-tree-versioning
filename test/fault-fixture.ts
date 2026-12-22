@@ -69,8 +69,9 @@ export function beforeSnapshotPublication(t: TestContext, artifact: "checkpoint"
   return (directory: string, run: () => Promise<void>) => { fault = { directory, run }; };
 }
 
-/** Windows cannot rename over an existing directory, even an empty one. */
+/** Exercise native Windows rename; emulate its refusal to replace even empty directories elsewhere. */
 export function rejectDirectoryReplacement(t: TestContext) {
+  if (process.platform === "win32") return;
   const rename = fsPromises.rename;
   const mocked = t.mock.method(fsPromises, "rename", async (...args: Parameters<typeof rename>) => {
     if (fs.lstatSync(args[1], { throwIfNoEntry: false })?.isDirectory()) {

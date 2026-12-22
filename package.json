@@ -22,6 +22,7 @@
   },
   "scripts": {
     "build": "npm run typecheck",
+    "test:inheritance": "node --import ./test/isolate.mjs --import tsx --test --test-concurrency=1 test/inheritance.test.ts test/inheritance-failures.test.ts test/inheritance-views.test.ts test/fork-startup.test.ts test/nested-inheritance.test.ts",
     "test:package": "node --import ./test/isolate.mjs --import tsx --test --test-concurrency=1 test/package.integration.ts",
     "test": "node --import ./test/isolate.mjs --import tsx --test --test-concurrency=1 test/*.test.ts",
     "typecheck": "tsc --noEmit"
